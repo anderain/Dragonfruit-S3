@@ -1,7 +1,7 @@
 #requires -Version 5
 <#
 .SYNOPSIS
-  Flash the built firmware to the M5 Paper from the Windows host using esptool.
+  Flash the built firmware to the M5Stack PaperS3 from the Windows host using esptool.
 
 .DESCRIPTION
   Docker Desktop on Windows can't reach COM ports, so the build runs in the
@@ -10,7 +10,7 @@
   so they always match what was just built.
 
 .PARAMETER Port
-  Serial port of the M5 Paper's CP210x bridge. Default COM5.
+  Serial port of the board's USB serial bridge. Default COM5.
 
 .PARAMETER Baud
   Flash baud rate. Default 460800.
@@ -57,7 +57,7 @@ for ($i = 0; $i -lt $pairs.Count; $i += 2) {
     Write-Host ("    {0}  {1}" -f $pairs[$i], $pairs[$i+1])
 }
 
-& python -m esptool --chip esp32 --port $Port --baud $Baud write-flash @writeArgs @pairs
+& python -m esptool --chip esp32s3 --port $Port --baud $Baud write-flash @writeArgs @pairs
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Flash failed (exit $LASTEXITCODE)." -ForegroundColor Red
     exit $LASTEXITCODE

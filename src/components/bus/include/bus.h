@@ -23,6 +23,13 @@
 
 void bus_init(const uint8_t *rom_data, size_t rom_size);
 uint8_t *bus_ram_ptr(void);
+const uint8_t *bus_rom_ptr(void);
+uint32_t bus_rom_size(void);
+
+/* Put the emulated RAM back to its power-on contents: all zero, with the 8-byte
+ * ROM reset vector at address 0. Used by bus_init and whenever a persisted RAM
+ * image is rejected (components/state_store) so the cold-boot path is valid. */
+void bus_ram_cold_clear(void);
 
 /* Called when sysDispatchTableP is written — populates table from ROM trap data */
 void bus_on_dispatch_table_set(uint32_t table_base);

@@ -5,7 +5,11 @@
 #include "layout.h"
 #include "silkscreen.h"
 #include "surface.h"
+#include "hostui_assets.h"
+#include "font5x7.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "sdkconfig.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -34,7 +38,10 @@ static const char *TAG = "display";
  *     genuine PAUSE. du_since_gc16 counts substantial DU redraws (a DU change >
  *     FB_DU_GHOST_BYTES; a blinking cursor / clock tick stays below and never counts). Once
  *     >= GC16_GHOST_REDRAWS have accumulated AND the screen has been settled for
- *     GC16_IDLE_POLLS consecutive polls, one GC16 repaints the current (unchanged) frame.
+ *     GC16_IDLE_POLLS consecutive polls, one GL16 repaint of the current (unchanged) frame
+ *     clears it. GL16 is the de-ghost request: the PaperS3 backend maps it to the quality
+ *     LUT every fourth clean and to the fast LUT otherwise, so an idle clean never blocks
+ *     the panel for the full quality time while the user may be about to tap.
  *  3. Hard ceiling (bound): if du_since_gc16 reaches GC16_DU_HARD_CAP it forces a GC16 in
  *     the push path regardless of idle/moving. This bounds worst-case ghosting for workloads
  *     that never pause (continuous animation/scroll) or that tick faster than the idle window
@@ -45,14 +52,14 @@ static const char *TAG = "display";
  *    settles, so a multi-batch redraw is shown once whole. Only SUBSTANTIAL changes
  *    (> FB_DU_GHOST_BYTES) are held — a tiny caret/cursor edit is drawn atomically, can't
  *    tear, and pushes immediately. Bounded so a continuous animation still shows its latest
- *    frame (~MAX_SETTLE_HOLDS * the display poll period in main.c, ~180 ms) instead of being
+ *    frame (~MAX_SETTLE_HOLDS * the display poll period in main.c, ~90 ms) instead of being
  *    starved — at the cap the latest sample is pushed even if still changing, so a redraw
  *    stretched past that can briefly show mid-draw (as DU, never a GC16 flash). */
 #define FB_DU_GHOST_BYTES      96                      /* a DU change > this is a real ghosting redraw (also the settle-hold floor) */
 #define FB_LARGE_CHANGE_BYTES (PALM_FB_SIZE * 3 / 8)   /* ~1200 of 3200 B -> immediate GC16 slate */
 #define MAX_SETTLE_HOLDS       3
 #define GC16_GHOST_REDRAWS     10                      /* accumulated ghosting DUs that make a cheap idle clean worthwhile */
-#define GC16_IDLE_POLLS        30                      /* settled polls (~1.8 s @ DISPLAY_POLL_MS) before the idle clean */
+#define GC16_IDLE_POLLS        60                      /* settled polls (~1.8 s @ DISPLAY_POLL_MS) before the idle clean */
 #define GC16_DU_HARD_CAP       32                      /* substantial DUs since last GC16 -> forced clean (~32 * ~258 ms DU ~= 8 s) */
 
 /* All panel placement / rotation / scale now lives in components/layout (the
@@ -118,10 +125,13 @@ static void region_load(const region_t *r, const uint8_t *screen_fb,
     for (int oy = 0; oy < box_h; oy++) {
         int w;
         surface_fill_row(r, screen_fb, g_silk, oy, gray_row, &w);
-        for (int ox = 0; ox < box_w; ox++) {
-            uint8_t g = gray_row[ox] ? 0xF : 0x0;   /* blank 0xFF -> 0xF, ink 0x00 -> 0x0 */
-            if (ox & 1) line_buf[ox >> 1] |= g;
-            else        line_buf[ox >> 1]  = (uint8_t)(g << 4);
+        /* Pack two grayscale pixels per byte, branch-free: this runs for the
+         * whole region box on every refresh (230k pixels for 480x480), so the
+         * per-pixel test/shift version was a measurable slice of the compose
+         * time. 0xFF (blank) -> 0xF (white), 0x00 (ink) -> 0x0 (black). */
+        for (int i = 0, o = 0; i + 1 < box_w; i += 2, o++) {
+            line_buf[o] = (uint8_t)((gray_row[i]     ? 0xF0 : 0x00) |
+                                    (gray_row[i + 1] ? 0x0F : 0x00));
         }
         it8951_load_pixels(line_buf, box_w / 2);
     }
@@ -208,8 +218,13 @@ esp_err_t display_init(void)
     esp_err_t err = it8951_init(&dev_info);
     if (err != ESP_OK) return err;
 
+#if !defined(CONFIG_IDF_TARGET_ESP32S3)
+    /* M5GFX's PaperS3 begin() already clears the panel; a second full-panel
+     * clear here is a very slow GC16-quality update and just doubles boot
+     * time. The M5Paper IT8951 path still needs it. */
     ESP_LOGI(TAG, "Clearing screen...");
     it8951_clear(IT8951_MODE_INIT);
+#endif
 
     memset(shadow_fb, 0, PALM_FB_SIZE);
     first_refresh = true;
@@ -236,6 +251,7 @@ void display_draw_static(void)
 {
     silkscreen_build(g_silk);
     draw_static_regions();
+    display_host_bars_draw();
     ESP_LOGI(TAG, "static draw: %d layout regions", layout_region_count());
 }
 
@@ -258,6 +274,7 @@ void display_resume_after_wake(void)
 {
     ESP_LOGI(TAG, "restoring screen after light sleep");
     draw_static_regions();
+    display_host_bars_draw();
     first_refresh = true;
 }
 
@@ -283,64 +300,9 @@ static void push_screen(const uint8_t *src, uint16_t mode)
 }
 
 /* ------------------------------------------------------------------ *
- *  Tiny 5x7 bitmap font for display_show_message().
- *
- *  Glyphs are stored as ASCII art so the source IS the proof — '#' is ink,
- *  anything else is blank. Indexed by (ASCII - ' '); undefined entries (and
- *  any NULL row) render blank, and lowercase is folded to uppercase before
- *  lookup. Only the characters we draw are defined; add more as needed.
+ *  Boot/status message screens. The 5x7 glyph table is shared with the host
+ *  UI (font5x7.c); this section only centers lines on the Palm framebuffer.
  * ------------------------------------------------------------------ */
-#define FONT_W 5
-#define FONT_H 7
-
-static const char *const font5x7['~' - ' ' + 1][FONT_H] = {
-    /* ' ' is left undefined -> blank. */
-    ['!' - ' '] = {"..#..","..#..","..#..","..#..","..#..",".....","..#.."},
-    ['(' - ' '] = {"..#..",".#...","#....","#....","#....",".#...","..#.."},
-    [')' - ' '] = {"..#..","...#.","....#","....#","....#","...#.","..#.."},
-    [',' - ' '] = {".....",".....",".....",".....","..##.","..##.",".#..."},
-    ['-' - ' '] = {".....",".....",".....","#####",".....",".....","....."},
-    ['.' - ' '] = {".....",".....",".....",".....",".....","..##.","..##."},
-    ['/' - ' '] = {"....#","....#","...#.","..#..",".#...","#....","#...."},
-    ['0' - ' '] = {".###.","#...#","#..##","#.#.#","##..#","#...#",".###."},
-    ['1' - ' '] = {"..#..",".##..","..#..","..#..","..#..","..#..",".###."},
-    ['2' - ' '] = {".###.","#...#","....#","...#.","..#..",".#...","#####"},
-    ['3' - ' '] = {"#####","...#.","..#..","...#.","....#","#...#",".###."},
-    ['4' - ' '] = {"...#.","..##.",".#.#.","#..#.","#####","...#.","...#."},
-    ['5' - ' '] = {"#####","#....","####.","....#","....#","#...#",".###."},
-    ['6' - ' '] = {"..##.",".#...","#....","####.","#...#","#...#",".###."},
-    ['7' - ' '] = {"#####","....#","...#.","..#..",".#...",".#...",".#..."},
-    ['8' - ' '] = {".###.","#...#","#...#",".###.","#...#","#...#",".###."},
-    ['9' - ' '] = {".###.","#...#","#...#",".####","....#","...#.",".##.."},
-    [':' - ' '] = {".....","..##.","..##.",".....","..##.","..##.","....."},
-    ['?' - ' '] = {".###.","#...#","....#","...#.","..#..",".....","..#.."},
-    ['A' - ' '] = {".###.","#...#","#...#","#####","#...#","#...#","#...#"},
-    ['B' - ' '] = {"####.","#...#","#...#","####.","#...#","#...#","####."},
-    ['C' - ' '] = {".###.","#...#","#....","#....","#....","#...#",".###."},
-    ['D' - ' '] = {"####.","#...#","#...#","#...#","#...#","#...#","####."},
-    ['E' - ' '] = {"#####","#....","#....","####.","#....","#....","#####"},
-    ['F' - ' '] = {"#####","#....","#....","####.","#....","#....","#...."},
-    ['G' - ' '] = {".###.","#...#","#....","#.###","#...#","#...#",".###."},
-    ['H' - ' '] = {"#...#","#...#","#...#","#####","#...#","#...#","#...#"},
-    ['I' - ' '] = {".###.","..#..","..#..","..#..","..#..","..#..",".###."},
-    ['J' - ' '] = {"..###","...#.","...#.","...#.","#..#.","#..#.",".##.."},
-    ['K' - ' '] = {"#...#","#..#.","#.#..","##...","#.#..","#..#.","#...#"},
-    ['L' - ' '] = {"#....","#....","#....","#....","#....","#....","#####"},
-    ['M' - ' '] = {"#...#","##.##","#.#.#","#.#.#","#...#","#...#","#...#"},
-    ['N' - ' '] = {"#...#","##..#","#.#.#","#..##","#...#","#...#","#...#"},
-    ['O' - ' '] = {".###.","#...#","#...#","#...#","#...#","#...#",".###."},
-    ['P' - ' '] = {"####.","#...#","#...#","####.","#....","#....","#...."},
-    ['Q' - ' '] = {".###.","#...#","#...#","#...#","#.#.#","#..#.",".##.#"},
-    ['R' - ' '] = {"####.","#...#","#...#","####.","#.#..","#..#.","#...#"},
-    ['S' - ' '] = {".####","#....","#....",".###.","....#","....#","####."},
-    ['T' - ' '] = {"#####","..#..","..#..","..#..","..#..","..#..","..#.."},
-    ['U' - ' '] = {"#...#","#...#","#...#","#...#","#...#","#...#",".###."},
-    ['V' - ' '] = {"#...#","#...#","#...#","#...#","#...#",".#.#.","..#.."},
-    ['W' - ' '] = {"#...#","#...#","#...#","#.#.#","#.#.#","#.#.#",".#.#."},
-    ['X' - ' '] = {"#...#","#...#",".#.#.","..#..",".#.#.","#...#","#...#"},
-    ['Y' - ' '] = {"#...#","#...#",".#.#.","..#..","..#..","..#..","..#.."},
-    ['Z' - ' '] = {"#####","....#","...#.","..#..",".#...","#....","#####"},
-};
 
 static void msg_set(uint8_t *fb, int x, int y)
 {
@@ -350,13 +312,12 @@ static void msg_set(uint8_t *fb, int x, int y)
 
 static void msg_draw_char(uint8_t *fb, int x, int y, char c, int scale)
 {
-    if (c >= 'a' && c <= 'z') c -= 32;
-    if (c < ' ' || c > '~') c = '?';
-    const char *const *g = font5x7[c - ' '];
-    for (int ry = 0; ry < FONT_H; ry++) {
+    const char *const *g = font5x7_glyph(c);
+    if (!g) return;
+    for (int ry = 0; ry < FONT5X7_H; ry++) {
         const char *row = g[ry];
         if (!row) continue;
-        for (int rx = 0; rx < FONT_W && row[rx]; rx++)
+        for (int rx = 0; rx < FONT5X7_W && row[rx]; rx++)
             if (row[rx] == '#')
                 for (int sy = 0; sy < scale; sy++)
                     for (int sx = 0; sx < scale; sx++)
@@ -370,8 +331,8 @@ static void show_message_mode(const char *msg, uint16_t mode)
     memset(msgfb, 0, sizeof(msgfb));
 
     const int scale  = 2;
-    const int adv    = (FONT_W + 1) * scale;   /* per-char advance incl. 1px gap */
-    const int line_h = (FONT_H + 2) * scale;   /* per-line advance incl. 2px gap */
+    const int adv    = (FONT5X7_W + 1) * scale;   /* per-char advance incl. 1px gap */
+    const int line_h = (FONT5X7_H + 2) * scale;   /* per-line advance incl. 2px gap */
 
     int nlines = 1;
     for (const char *p = msg; *p; p++) if (*p == '\n') nlines++;
@@ -403,6 +364,188 @@ static void show_message_mode(const char *msg, uint16_t mode)
 
 void display_show_message(const char *msg)      { show_message_mode(msg, IT8951_MODE_GC16); }
 void display_show_message_fast(const char *msg) { show_message_mode(msg, IT8951_MODE_A2); }
+
+/* Push a caller-owned 160x160 1bpp Palm canvas (MSB-first, 1 = ink) into every
+ * REGION_SCREEN. The host menu uses this to draw arbitrary text UI instead of
+ * the centered message screens. `clean` selects GC16 (open/close, periodic
+ * de-ghost) vs A2 (selection/list updates). Call with the display task parked;
+ * the menu-active gate in main.c keeps display_refresh from overwriting it. */
+void display_show_screen(const uint8_t *fb, bool clean)
+{
+    if (!fb) return;
+    const uint16_t mode = clean ? IT8951_MODE_GC16 : IT8951_MODE_A2;
+    for (int i = 0; i < layout_region_count(); i++) {
+        const region_t *r = layout_region(i);
+        if (r->kind == REGION_SCREEN)
+            region_blit(r, fb, mode);
+    }
+}
+
+/* Same as display_show_screen() but with the quality (INIT) waveform: the
+ * host menu's manual REFRESH/de-ghost action. */
+void display_show_screen_quality(const uint8_t *fb)
+{
+    if (!fb) return;
+    for (int i = 0; i < layout_region_count(); i++) {
+        const region_t *r = layout_region(i);
+        if (r->kind == REGION_SCREEN)
+            region_blit(r, fb, IT8951_MODE_INIT);
+    }
+}
+
+/* ------------------------------------------------------------------ *
+ *  Host UI bars (top: menu/logo/refresh, bottom: machine buttons)
+ *
+ *  The layout only covers the Palm surface; the panel strips left and right of
+ *  every region are free and, because the panel is presented rotated 90 deg CCW,
+ *  they are the TOP and BOTTOM edges in portrait. They are filled with imported
+ *  1bpp artwork (hostui_assets.c) and are NOT part of the emulated digitizer:
+ *  layout_panel_to_palm() returns false there, so input.c intercepts taps.
+ *
+ *  Assets are authored portrait/upright; blit_user_img rotates them into the
+ *  panel buffer (user +x = panel -y, user +y = panel +x).
+ * ------------------------------------------------------------------ */
+
+#define TOP_PANEL_W  DISPLAY_HOST_TOP_INSET  /* panel x 0..95   (user 540x96)  */
+#define BOT_PANEL_W  152                    /* panel x 808..959 (user 540x152) */
+#define TOP_SEP_X    (TOP_PANEL_W - 10)     /* 2-px rule, 8 px above the screen */
+#define BOT_SEP_OFF  0                      /* 2-px rule at the bar's inner edge */
+
+typedef struct {
+    host_action_t   act;
+    hostui_img_id_t img;
+    int16_t x, y, w, h;                  /* user-space rect inside the bar */
+} host_btn_t;
+
+static const host_btn_t TOP_BTNS[] = {
+    { HOST_ACT_MENU,    HOSTUI_IMG_MENU,    11, 10,  88, 72 },
+    { HOST_ACT_NONE,    HOSTUI_IMG_LOGO,   115, 10, 310, 72 },
+    { HOST_ACT_REFRESH, HOSTUI_IMG_REFRESH,441, 10,  88, 72 },
+};
+
+static const host_btn_t BOT_BTNS[] = {
+    { HOST_ACT_POWER,     HOSTUI_IMG_POWER,   0, 46, 35, 60 },
+    { HOST_ACT_DATEBOOK,  HOSTUI_IMG_DATE,   51, 40, 72, 72 },
+    { HOST_ACT_ADDRESS,   HOSTUI_IMG_ADDR,  143, 40, 72, 72 },
+    { HOST_ACT_PAGE_UP,   HOSTUI_IMG_UP,    243, 16, 56, 56 },
+    { HOST_ACT_PAGE_DOWN, HOSTUI_IMG_DOWN,  243, 80, 56, 56 },
+    { HOST_ACT_TODO,      HOSTUI_IMG_TODO,  327, 40, 72, 72 },
+    { HOST_ACT_MEMO,      HOSTUI_IMG_MEMO,  419, 40, 72, 72 },
+};
+
+static bool s_top_vis, s_bot_vis;
+static int  s_bot_x;
+
+static void hostui_geom(void)
+{
+    int left = layout_panel_w(), right = 0;
+    for (int i = 0; i < layout_region_count(); i++) {
+        const region_t *r = layout_region(i);
+        int bw, bh;
+        layout_region_box(r, &bw, &bh);
+        if (r->panel_x < left) left = r->panel_x;
+        if (r->panel_x + bw > right) right = r->panel_x + bw;
+    }
+    const int pw = layout_panel_w();
+    s_top_vis = (left >= TOP_PANEL_W);          /* stock layout: left = 148 */
+    s_bot_vis = (pw - right >= BOT_PANEL_W);    /* stock layout: right = 808 */
+    s_bot_x = pw - BOT_PANEL_W;                 /* flush with the panel edge */
+}
+
+/* Blit one portrait-orientation 1bpp asset into the panel buffer at its user
+ * position inside a bar anchored at panel x = bar_x0. Writes s_full only; the
+ * caller pushes the bar once at the end. */
+static void blit_user_img(const hostui_img_t *img, int ax, int ay, int bar_x0)
+{
+    if (!img || !img->bits || img->w == 0 || img->h == 0) return;
+    const int stride = (img->w + 7) / 8;
+    const int px0 = bar_x0 + ay;
+    const int py0 = 539 - (ax + img->w - 1);
+    const int pw = img->h;                       /* panel width  */
+    const int ph = img->w;                       /* panel height */
+    if (pw < 2 || pw > LINE_BUF_BYTES * 2 || ph < 1 || py0 < 0 || px0 < 0) return;
+
+    it8951_load_area_start((uint16_t)px0, (uint16_t)py0, (uint16_t)pw, (uint16_t)ph);
+    for (int row = 0; row < ph; row++) {
+        const int u = img->w - 1 - row;          /* user column for this panel row */
+        const int bo = u >> 3, sh = 7 - (u & 7);
+        for (int v = 0; v < pw; v++) {           /* v = user row -> panel column */
+            const uint8_t bit = (uint8_t)((img->bits[v * stride + bo] >> sh) & 1);
+            const uint8_t nib = bit ? 0x0 : 0xF;
+            if (v & 1) line_buf[v >> 1] |= nib;
+            else       line_buf[v >> 1] = (uint8_t)(nib << 4);
+        }
+        it8951_load_pixels(line_buf, (size_t)pw / 2);
+    }
+    it8951_load_end();
+}
+
+void display_host_bars_draw(void)
+{
+    hostui_geom();
+    const int ph = layout_panel_h();
+
+    /* No background fill: the bars are drawn straight onto the paper, and a
+     * 2-px rule separates each bar from the Palm content (8 px clear of it). */
+    if (s_top_vis) {
+        for (size_t i = 0; i < sizeof(TOP_BTNS) / sizeof(TOP_BTNS[0]); i++) {
+            const host_btn_t *b = &TOP_BTNS[i];
+            blit_user_img(hostui_img(b->img), b->x, b->y, 0);
+        }
+        it8951_fill_area(TOP_SEP_X, 0, 2, (uint16_t)ph, 0x0);
+        it8951_display_area(0, 0, TOP_PANEL_W, (uint16_t)ph, IT8951_MODE_GC16);
+    }
+
+    if (s_bot_vis) {
+        for (size_t i = 0; i < sizeof(BOT_BTNS) / sizeof(BOT_BTNS[0]); i++) {
+            const host_btn_t *b = &BOT_BTNS[i];
+            blit_user_img(hostui_img(b->img), b->x, b->y, s_bot_x);
+        }
+        it8951_fill_area((uint16_t)(s_bot_x + BOT_SEP_OFF), 0, 2, (uint16_t)ph, 0x0);
+        it8951_display_area((uint16_t)s_bot_x, 0, BOT_PANEL_W, (uint16_t)ph,
+                            IT8951_MODE_GC16);
+    }
+
+    ESP_LOGI(TAG, "host bars: top=%d bottom=%d (x=%d)", (int)s_top_vis,
+             (int)s_bot_vis, s_bot_x);
+}
+
+host_action_t display_host_hit(int panel_x, int panel_y)
+{
+    hostui_geom();
+    const int u = 539 - panel_y;                 /* user x */
+    if (u < 0 || u >= 540) return HOST_ACT_NONE;
+
+    if (s_top_vis && panel_x >= 0 && panel_x < TOP_PANEL_W) {
+        for (size_t i = 0; i < sizeof(TOP_BTNS) / sizeof(TOP_BTNS[0]); i++) {
+            const host_btn_t *b = &TOP_BTNS[i];
+            if (u >= b->x && u < b->x + b->w &&
+                panel_x >= b->y && panel_x < b->y + b->h)
+                return b->act;
+        }
+    }
+
+    if (s_bot_vis && panel_x >= s_bot_x && panel_x < s_bot_x + BOT_PANEL_W) {
+        const int v = panel_x - s_bot_x;         /* user y */
+        for (size_t i = 0; i < sizeof(BOT_BTNS) / sizeof(BOT_BTNS[0]); i++) {
+            const host_btn_t *b = &BOT_BTNS[i];
+            if (u >= b->x && u < b->x + b->w &&
+                v >= b->y && v < b->y + b->h)
+                return b->act;
+        }
+    }
+    return HOST_ACT_NONE;
+}
+
+void display_force_refresh(void)
+{
+    /* s_full already holds the composed Palm screen, silk and both bars, so a
+     * full-panel GC16 is a true repaint. Force it (bypassing the dirty-rect
+     * shrink) so the de-ghost really covers the whole panel. */
+    it8951_display_force(0, 0, layout_panel_w(), layout_panel_h(),
+                         IT8951_MODE_INIT);   /* quality waveform */
+    ESP_LOGI(TAG, "forced full GC16 refresh");
+}
 
 /* Single pass over the framebuffer answering both questions the policy needs, reading each
  * byte once: *nchanged = bytes differing from the last PUSHED frame (shadow_fb) — the dirty
@@ -448,8 +591,14 @@ void display_refresh(void)
         if (idle_polls < GC16_IDLE_POLLS) idle_polls++;
         if (idle_polls >= GC16_IDLE_POLLS && du_since_gc16 >= GC16_GHOST_REDRAWS) {
             du_since_gc16 = 0;
-            ESP_LOGI(TAG, "refresh #%lu GC16 idle-clean", (unsigned long)(refresh_count + 1));
-            push_screen(shadow_fb, IT8951_MODE_GC16);   /* repaint the known frame */
+            const int64_t clean_t0 = esp_timer_get_time();
+            /* GL16, not GC16: this is a de-ghost repaint of an unchanged frame,
+             * and the backend paces it as fast-mostly / quality-every-fourth
+             * instead of always paying quality's full time. */
+            push_screen(shadow_fb, IT8951_MODE_GL16);
+            ESP_LOGI(TAG, "refresh #%lu GL16 idle-clean, %lld ms",
+                     (unsigned long)(refresh_count + 1),
+                     (long long)((esp_timer_get_time() - clean_t0) / 1000));
         }
         return;
     }
@@ -490,14 +639,19 @@ void display_refresh(void)
                 (nchanged > FB_LARGE_CHANGE_BYTES && !still_moving);
     uint16_t mode = gc16 ? IT8951_MODE_GC16 : IT8951_MODE_DU;
 
-    ESP_LOGI(TAG, "refresh #%lu %s (%u B)", (unsigned long)(refresh_count + 1),
-             gc16 ? "GC16" : "DU", (unsigned)nchanged);
-
     memcpy(shadow_fb, fb, PALM_FB_SIZE);
 
     /* 90 deg CCW blit (see screen_blit_1bpp): each native output row maps to a
-     * single Palm framebuffer COLUMN, top row = column 159 .. last = column 0. */
+     * single Palm framebuffer COLUMN, top row = column 159 .. last = column 0.
+     * The timestamp spans the whole push (compose + panel scan) and is reported
+     * in a single line: two log lines per refresh cost ~8 ms of UART at
+     * 115200, which is real latency against a ~200 ms update. */
+    const int64_t push_t0 = esp_timer_get_time();
     push_screen(shadow_fb, mode);
+    ESP_LOGI(TAG, "refresh #%lu %s (%u B) %lld ms",
+             (unsigned long)refresh_count, gc16 ? "GC16" : "DU",
+             (unsigned)nchanged,
+             (long long)((esp_timer_get_time() - push_t0) / 1000));
 
     /* Accumulate substantial DU redraws toward the de-ghost tiers — a blinking cursor or
      * clock tick (<= FB_DU_GHOST_BYTES) ghosts negligibly and must not drive a flash. Count
@@ -516,7 +670,7 @@ void display_refresh(void)
  *  periodic GC16) can be tuned to real numbers instead of the codebase's vague
  *  "GC16 ~2-5 s" guess. Must run on the display task (the sole IT8951 SPI
  *  owner); main.c services the console request flag from that task. Streams one
- *  "= WAVE ..." line per (area,mode) so tools/serial_console.py captures them
+ *  "= WAVE ..." line per (area,mode) so a serial console can capture them
  *  like any reply. Disruptive by design (it flashes the panel through a
  *  white->black flip per mode); the live screen + silkscreen are restored at the
  *  end the same way a wake does.

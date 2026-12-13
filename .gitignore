@@ -38,3 +38,13 @@ reference/
 *.log
 screen*.png
 *_trace.log
+
+# Vendored M5GFX dependency (fetched from the Espressif component registry)
+/src/components/M5GFX/
+/src/components/M5GFX-*.zip
+
+# Windows Explorer thumbnails
+Thumbs.db
+
+# ESP-IDF component-manager lockfile (generated locally)
+dependencies.lock

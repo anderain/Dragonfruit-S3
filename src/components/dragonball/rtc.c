@@ -92,6 +92,15 @@ void db_rtc_advance(uint32_t cpu_cycles)
      * awake; time-of-day (rtc_tod) still advances either way, so the clock stays
      * correct. The 24Hr midnight rollover is left enabled — it's a legitimate,
      * ~daily wake. */
+    /* Never let a host clock jump (e.g. RTC/NTP) make us catch up seconds one
+     * at a time for millions of iterations. Five seconds of catch-up is plenty
+     * to keep the emulated clock sane after a normal scheduling gap. */
+    if (now > rtc_last_real + 5) {
+        ESP_LOGW(TAG, "RTC catch-up capped: %lld s -> 5 s",
+                 (long long)(now - rtc_last_real));
+        rtc_last_real = now - 5;
+    }
+
     bool awake = !db_is_asleep();
     while (rtc_last_real < now) {
         rtc_last_real++;

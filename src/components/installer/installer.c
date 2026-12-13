@@ -3,6 +3,7 @@
 
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "esp_log.h"   /* host: stubbed by esp_shim.h */
 #include "bus.h"        /* bus_read/write, g_bus_ram, BUS_RAM_SIZE */
@@ -438,6 +439,40 @@ static bool stage_write(ictx_t *c, uint32_t dstP, const uint8_t *src, uint32_t b
     return ok;
 }
 
+/* Does card-0 DB `dbname` exist? Drives only MemPtrNew/DmFindDatabase/MemPtrFree,
+ * so it is safe to call from the menu once the OS is up. Used to make the
+ * install confirmation explicit about replacing existing data. */
+bool installer_db_exists(m68k_cpu_t *cpu, const char *dbname)
+{
+    if (!cpu || !dbname || !dbname[0]) return false;
+    if (db_is_asleep()) return false;
+    /* Never drive MemPtrNew/DmFindDatabase before the OS has finished
+     * UIInitialize: the dispatch table resolves earlier than MemInit, so this
+     * authoritative gate is required (same one installer_pump uses). */
+    if (!installer_os_ready() || !m68k_ui_initialized()) return false;
+
+    ictx_t c;
+    memset(&c, 0, sizeof c);
+    c.cpu = cpu;
+    c.h_find    = trap_handler(TRAP_DmFindDatabase);
+    c.h_memnew  = trap_handler(TRAP_MemPtrNew);
+    c.h_memfree = trap_handler(TRAP_MemChunkFree);
+    if (!c.h_find || !c.h_memnew || !c.h_memfree) return false;
+
+    c.scratch = mem_ptr_new(&c, SCRATCH_SZ);
+    if (!c.scratch || c.scratch + SCRATCH_SZ > BUS_RAM_SIZE) return false;
+
+    size_t n = strlen(dbname);
+    if (n >= HDR_NAME_LEN) n = HDR_NAME_LEN - 1;
+    for (size_t i = 0; i < n; i++) bus_write8(c.scratch + i, (uint8_t)dbname[i]);
+    bus_write8(c.scratch + n, 0);
+
+    uint32_t id = dm_find(&c, 0, c.scratch);
+    bool exists = (id != 0) && !c.aborted;
+    mem_free(&c, c.scratch);
+    return exists;
+}
+
 /* ---- header parse + validate --------------------------------------------- */
 typedef struct {
     char     name[HDR_NAME_LEN];
@@ -495,6 +530,16 @@ static bool parse_header(const uint8_t *img, size_t size, pdb_hdr_t *h)
         if (chunk < prev) return false;
         prev = chunk;
     }
+    return true;
+}
+
+bool installer_peek_image(const uint8_t *image, size_t size, char dbname[32])
+{
+    if (!image || !dbname) return false;
+    pdb_hdr_t h;
+    if (!parse_header(image, size, &h)) return false;
+    memcpy(dbname, h.name, HDR_NAME_LEN);
+    dbname[HDR_NAME_LEN - 1] = '\0';
     return true;
 }
 
@@ -1450,6 +1495,90 @@ static uint8_t *read_file_psram(const char *path, size_t *out_sz)
     fclose(f);
     if (rd != sz) { ESP_LOGW(TAG, "short read on %s", path); heap_caps_free(buf); return NULL; }
     *out_sz = sz;
+    return buf;
+}
+
+static char lower_ascii(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
+
+static int dir_entry_cmp(const void *pa, const void *pb)
+{
+    const install_dir_entry_t *a = (const install_dir_entry_t *)pa;
+    const install_dir_entry_t *b = (const install_dir_entry_t *)pb;
+    if (a->is_dir != b->is_dir) return b->is_dir - a->is_dir;   /* dirs first */
+    const unsigned char *p = (const unsigned char *)a->name;
+    const unsigned char *q = (const unsigned char *)b->name;
+    for (;;) {
+        char ca = lower_ascii((char)*p++);
+        char cb = lower_ascii((char)*q++);
+        if (ca != cb) return (int)(unsigned char)ca - (int)(unsigned char)cb;
+        if (!ca) return 0;
+    }
+}
+
+int installer_list_dir(const char *path, install_dir_entry_t *out, int max)
+{
+    if (!path || !out || max <= 0) return -1;
+
+    char dir[192];
+    snprintf(dir, sizeof dir, "%s%.*s", M5_SD_MOUNT_POINT,
+             (int)sizeof dir - (int)strlen(M5_SD_MOUNT_POINT) - 1, path);
+
+    sdmmc_card_t *card = NULL;
+    if (m5_sd_mount(&card) != ESP_OK) return -2;
+
+    DIR *d = opendir(dir);
+    if (!d) {
+        ESP_LOGW(TAG, "cannot open %s", dir);
+        m5_sd_unmount(card);
+        return -1;
+    }
+
+    int n = 0;
+    struct dirent *de;
+    while (n < max && (de = readdir(d)) != NULL) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+
+        char full[512];
+        snprintf(full, sizeof full, "%s/%s", dir, de->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+
+        bool is_dir = S_ISDIR(st.st_mode);
+        int kind = kind_of(de->d_name);
+        if (!is_dir && kind < 0) continue;      /* hide other file types */
+        if (strlen(de->d_name) >= sizeof out[n].name) {
+            ESP_LOGW(TAG, "skip %s (name too long)", full);
+            continue;
+        }
+
+        snprintf(out[n].name, sizeof out[n].name, "%s", de->d_name);
+        out[n].size = is_dir ? 0 : (uint32_t)st.st_size;
+        out[n].is_dir = is_dir ? 1 : 0;
+        out[n].installable = (!is_dir && kind >= 0) ? 1 : 0;
+        n++;
+    }
+    closedir(d);
+    qsort(out, (size_t)n, sizeof out[0], dir_entry_cmp);
+    m5_sd_unmount(card);
+    return n;
+}
+
+uint8_t *installer_read_file(const char *path, size_t *out_size)
+{
+    if (out_size) *out_size = 0;
+    if (!path) return NULL;
+
+    char full[192];
+    snprintf(full, sizeof full, "%s%.*s", M5_SD_MOUNT_POINT,
+             (int)sizeof full - (int)strlen(M5_SD_MOUNT_POINT) - 1, path);
+
+    sdmmc_card_t *card = NULL;
+    if (m5_sd_mount(&card) != ESP_OK) return NULL;
+    uint8_t *buf = read_file_psram(full, out_size);
+    m5_sd_unmount(card);
     return buf;
 }
 

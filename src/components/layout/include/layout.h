@@ -105,6 +105,12 @@ const region_t *layout_region(int i);
 uint16_t layout_panel_w(void);
 uint16_t layout_panel_h(void);
 
+/* Shift every region along the panel's long axis so the topmost one starts at
+ * panel x = inset. The PaperS3 host UI uses this to tuck the Palm band directly
+ * under the top bar (the default layout is otherwise centred on the panel). A
+ * custom palm.cfg placement is left untouched by the caller. */
+void layout_set_top_inset(int inset);
+
 /* The region's panel bounding box size (after rotation). Width is always a
  * multiple of 4 (the loader guarantees it). */
 void layout_region_box(const region_t *r, int *box_w, int *box_h);
@@ -126,6 +132,31 @@ void layout_src_to_panel(const region_t *r, int palm_x, int palm_y,
  * layout_panel_to_palm() is just this applied across all regions in order. */
 bool layout_region_panel_to_palm(const region_t *r, int panel_x, int panel_y,
                                  int *palm_x, int *palm_y);
+
+/* Row-affine inverse map — the render fast path.
+ *
+ * Because a region is only ever rotated by a multiple of 90 deg and scaled by
+ * integers, the inverse map is separable along one output row: one Palm axis
+ * is constant for the whole row, the other advances by one every `period`
+ * output pixels (the scale of that axis). The blitter can therefore sample
+ * each Palm pixel once and emit `period` panel pixels, instead of running the
+ * full inverse (two divisions + a switch) per panel pixel. */
+typedef struct {
+    bool fixed_is_x;   /* true: palm_x is constant, palm_y steps; false: vice versa */
+    int  fixed;        /* constant Palm coordinate for the row (already clamped) */
+    int  start;        /* stepping coordinate at output column 0 */
+    int  step;         /* +1 or -1 */
+    int  period;       /* output pixels per Palm pixel (scale of the stepping axis) */
+    int  var_lo;       /* clamp bounds for the stepping coordinate */
+    int  var_hi;
+} layout_row_map_t;
+
+/* Build the row-affine map for output `row` of the region box. Returns false if
+ * the row is outside the box or the region has an invalid rotation/scale
+ * (callers then fall back to layout_region_panel_to_palm per pixel). The
+ * expanded map is guaranteed to produce exactly the same palm coordinates as
+ * that function for every output column; host/test_layout.c asserts it. */
+bool layout_region_row_map(const region_t *r, int row, layout_row_map_t *out);
 
 /* Input-side inverse map: a panel touch (panel_x, panel_y) -> Palm coords.
  * Searches regions in order; returns true and fills (*palm_x,*palm_y) for the

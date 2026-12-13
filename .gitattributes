@@ -11,6 +11,8 @@
 
 # Binary assets (don't let git apply EOL/diff filters)
 *.png   binary
+*.webp  binary
+*.bmp   binary
 *.rom   binary
 *.prc   binary
 *.pdb   binary

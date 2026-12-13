@@ -97,6 +97,67 @@ bool layout_region_panel_to_palm(const region_t *r, int panel_x, int panel_y,
     return true;
 }
 
+bool layout_region_row_map(const region_t *r, int row, layout_row_map_t *out)
+{
+    if (r == NULL || out == NULL)
+        return false;
+    if (r->rot != ROT_0 && r->rot != ROT_90 && r->rot != ROT_180 && r->rot != ROT_270)
+        return false;
+
+    int box_w, box_h;
+    layout_region_box(r, &box_w, &box_h);
+    if (row < 0 || row >= box_h)
+        return false;
+
+    const int ew = r->palm_w * r->scale_x;
+    const int eh = r->palm_h * r->scale_y;
+    int fixed_u = 0, fixed_v = 0;
+    bool fixed_is_x;
+    int start, step, period, lo, hi;
+
+    switch (r->rot) {
+    case ROT_0:                       /* palm_y fixed, palm_x steps right */
+        fixed_v = row / r->scale_y;
+        fixed_is_x = false;
+        start = 0; step = +1; period = r->scale_x;
+        lo = 0; hi = r->palm_w - 1;
+        break;
+    case ROT_90:                      /* palm_x fixed, palm_y steps down */
+        fixed_u = (ew - 1 - row) / r->scale_x;
+        fixed_is_x = true;
+        start = 0; step = +1; period = r->scale_y;
+        lo = 0; hi = r->palm_h - 1;
+        break;
+    case ROT_180:                     /* palm_y fixed, palm_x steps left */
+        fixed_v = (eh - 1 - row) / r->scale_y;
+        fixed_is_x = false;
+        start = r->palm_w - 1; step = -1; period = r->scale_x;
+        lo = 0; hi = r->palm_w - 1;
+        break;
+    default:                          /* ROT_270: palm_x fixed, palm_y steps up */
+        fixed_u = row / r->scale_x;
+        fixed_is_x = true;
+        start = r->palm_h - 1; step = -1; period = r->scale_y;
+        lo = 0; hi = r->palm_h - 1;
+        break;
+    }
+
+    if (period <= 0)
+        return false;
+
+    if (fixed_u < 0) fixed_u = 0; else if (fixed_u >= r->palm_w) fixed_u = r->palm_w - 1;
+    if (fixed_v < 0) fixed_v = 0; else if (fixed_v >= r->palm_h) fixed_v = r->palm_h - 1;
+
+    out->fixed_is_x = fixed_is_x;
+    out->fixed   = fixed_is_x ? r->palm_x + fixed_u : r->palm_y + fixed_v;
+    out->start   = fixed_is_x ? r->palm_y + start  : r->palm_x + start;
+    out->step    = step;
+    out->period  = period;
+    out->var_lo  = fixed_is_x ? r->palm_y + lo     : r->palm_x + lo;
+    out->var_hi  = fixed_is_x ? r->palm_y + hi     : r->palm_x + hi;
+    return true;
+}
+
 /* ------------------------------------------------------------------ *
  *  Active layout
  * ------------------------------------------------------------------ */
@@ -112,6 +173,24 @@ const region_t *layout_region(int i)
 }
 uint16_t layout_panel_w(void) { return s_panel_w; }
 uint16_t layout_panel_h(void) { return s_panel_h; }
+
+void layout_set_top_inset(int inset)
+{
+    if (s_region_count == 0)
+        return;
+
+    int min_x = 0x7FFF;
+    for (int i = 0; i < s_region_count; i++)
+        if (s_regions[i].panel_x < min_x) min_x = s_regions[i].panel_x;
+    if (min_x == 0x7FFF)
+        return;
+
+    const int dx = inset - min_x;
+    if (dx == 0)
+        return;
+    for (int i = 0; i < s_region_count; i++)
+        s_regions[i].panel_x = (int16_t)(s_regions[i].panel_x + dx);
+}
 
 bool layout_panel_to_palm(int panel_x, int panel_y, int *palm_x, int *palm_y)
 {

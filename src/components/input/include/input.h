@@ -38,6 +38,20 @@ int input_pop_br_request(void);
  * while the input task is parked. Returns true while pressed. */
 bool input_button_held(int which);
 
+/* --- Host menu events (PaperS3 touch UI when the MENU overlay is active) ----
+ * input_poll() translates screen taps and the host bar buttons into these
+ * events; the CPU task drains them while emulation is paused. Coordinates are
+ * Palm screen space (0..159). */
+typedef enum {
+    INPUT_MENU_KEY_UP = 1,
+    INPUT_MENU_KEY_DOWN,
+    INPUT_MENU_KEY_BACK,
+    INPUT_MENU_KEY_REFRESH,
+} input_menu_key_t;
+
+bool input_pop_menu_tap(int16_t *x, int16_t *y);
+bool input_pop_menu_key(int *key);
+
 /* A key event queued for injection via the ROM's EvtEnqueueKey trap. ascii is
  * the WChar (or vchr* virtual code); modifiers carries e.g. commandKeyMask for
  * virtual keys. Drained by the CPU task (the sole writer of CPU state). */

@@ -1,7 +1,7 @@
 #requires -Version 5
 <#
 .SYNOPSIS
-  Build the Dragonfruit (Palm IIIx emulator) firmware inside the ESP-IDF Docker container.
+  Build the Dragonfruit-S3 (Palm IIIx emulator) firmware inside the ESP-IDF Docker container.
 
 .DESCRIPTION
   Wraps `docker compose run --rm idf idf.py ...`. With no arguments it runs a

@@ -27,6 +27,10 @@ set(EMU_SOURCES
     ../components/layout/layout.c
     ../components/display/silkscreen.c
     ../components/display/surface.c
+    ../components/display/hostui_assets.c
+    ../components/display/font5x7.c
+    ../components/hostui/hostui_menu.c
+    ../components/hostui/hostui_canvas.c
 )
 
 add_executable(dragonfruit ${EMU_SOURCES})
@@ -39,6 +43,8 @@ target_include_directories(dragonfruit PRIVATE
     ../components/installer/include
     ../components/layout/include
     ../components/display                  # silkscreen.h, surface.h
+    ../components/display/include          # hostui_assets.h
+    ../components/hostui/include           # hostui.h
 )
 
 # Use our shim instead of real ESP headers
@@ -110,6 +116,27 @@ else()
         -include ${CMAKE_CURRENT_SOURCE_DIR}/esp_shim.h
         -Wall -Wextra -Wno-unused-parameter -O2
     )
+endif()
+
+# --- Host menu state-machine self-test (host-only) ----------------------
+# hostui_menu/hostui_canvas are pure C: no ESP headers, no SD, no emulator
+# state. This exercises page navigation, confirmations, result targets and
+# canvas rendering.
+add_executable(test_hostui
+    test_hostui.c
+    ../components/hostui/hostui_menu.c
+    ../components/hostui/hostui_canvas.c
+    ../components/display/font5x7.c
+)
+target_include_directories(test_hostui PRIVATE
+    ../components/display/include
+    ../components/display
+    ../components/hostui/include
+)
+if(MSVC)
+    target_compile_options(test_hostui PRIVATE /W3)
+else()
+    target_compile_options(test_hostui PRIVATE -Wall -Wextra -O2)
 endif()
 
 # --- digitizer.cfg / GT911 config self-test (host-only) -----------------

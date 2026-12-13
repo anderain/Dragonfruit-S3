@@ -25,8 +25,17 @@
 #include "palm_config.h"
 #include "installer.h"
 #include "backup.h"
+#include "state_store.h"
+#include "hostui.h"
 
 static const char *TAG = "emu";
+
+/* M1 display bring-up: initialize the PaperS3 panel and show a message, then
+ * halt before touching the SD card or the emulator. Set to 0 for the normal
+ * Palm OS boot once the panel backend has been verified on hardware. */
+#ifndef DFRUIT_DISPLAY_SMOKE_TEST
+#define DFRUIT_DISPLAY_SMOKE_TEST 0
+#endif
 
 m68k_cpu_t *cpup;
 #define cpu (*cpup)
@@ -53,12 +62,13 @@ static volatile uint32_t total_cycles = 0;
  * loop boundary (so neither is mid SPI/I2C) and waits for both to acknowledge
  * via the event group. */
 static volatile bool      esp32_powersave_requested = false;
+static volatile bool      display_park_requested = false;   /* menu drawing: display only */
 static EventGroupHandle_t park_eg = NULL;
 
 /* Panel-refresh gate (toggled by the `disp on|off` debug-console command). When
  * off, the display task blanks the e-ink once and then stops refreshing it — used
- * during long autonomous soak tests to spare e-ink wear while the emulator and
- * the serial console keep running. Default on. */
+ * during long-running tests to spare e-ink wear while the emulator and the
+ * serial console keep running. Default on. */
 volatile bool g_display_enabled = true;
 
 /* One-shot e-ink waveform timing benchmark (debug-console `wavetime`). Set by
@@ -87,6 +97,41 @@ volatile bool g_warm_reset_request = false;        /* console "reset" / batch re
  * warm reset. Only the two request booleans + arg cross threads; the rest is
  * cpu-task-private and read racily by `backup status`. */
 backup_runtime_t g_backup = { .last = BACKUP_OK };
+
+/* M5 "suspend to SD": the console's `save` command sets this; the cpu task (the
+ * sole writer of emulated RAM) services it when the emulated CPU is stopped so
+ * the storage heap is not mid-update. */
+volatile bool g_state_save_request = false;
+
+/* Host UI bar actions (input.c -> tasks). The cpu task services menu/resume/
+ * power; the display task services refresh. g_host_menu_active is read by the
+ * input task to turn any tap into "resume", and g_emu_paused gates the batch
+ * loop. */
+volatile bool g_host_menu_req = false;
+volatile bool g_host_resume_req = false;
+volatile bool g_host_power_req = false;
+volatile bool g_host_refresh_req = false;
+volatile bool g_host_menu_active = false;
+static volatile bool g_emu_paused = false;
+
+/* Host menu runtime (MENU overlay + /install browser). The page state/renderer
+ * live in components/hostui. These buffers are deliberately PSRAM-backed: their
+ * ~8 KB used to sit in internal .bss and shrank the internal heap enough that
+ * the 16 KB CPU task stack could no longer be allocated (a silent boot failure:
+ * the emulated Palm never ran and the display waited for a framebuffer forever). */
+static hostui_t *g_ui = NULL;
+static uint8_t  *g_menu_fb = NULL;
+static uint8_t  *g_menu_img = NULL;
+static size_t    g_menu_img_size = 0;
+static uint8_t   g_menu_fast_draws = 0;
+static install_dir_entry_t *g_menu_scan = NULL;
+
+/* Restore lifecycle (cpu task only): a restore that touched any DB must reboot
+ * before the OS can use the new databases, and the resulting RAM must be
+ * committed to /state after the reboot so a later reset does not load the
+ * pre-restore snapshot and silently undo the restore. */
+static bool g_restore_reboot_pending = false;
+static bool g_post_restore_save = false;
 
 /* Yield hook the installer calls every 32 records so a large .pdb install can't
  * starve the core-1 idle task past the 5 s task-watchdog window. */
@@ -183,6 +228,29 @@ static void unpark_io_tasks(void)
     if (park_eg) xEventGroupClearBits(park_eg, PARK_ALL);
 }
 
+/* Park only the display task for a menu redraw. The input task keeps sampling
+ * so taps during the ~0.3 s e-ink push are queued instead of lost. MUST be
+ * called from the cpu task. */
+static bool park_display_task(uint32_t timeout_ms)
+{
+    if (!park_eg) return false;
+    xEventGroupClearBits(park_eg, PARK_DISPLAY);
+    display_park_requested = true;
+    EventBits_t b = xEventGroupWaitBits(park_eg, PARK_DISPLAY, pdFALSE, pdTRUE,
+                                        pdMS_TO_TICKS(timeout_ms));
+    if (!(b & PARK_DISPLAY)) {
+        display_park_requested = false;
+        return false;
+    }
+    return true;
+}
+
+static void unpark_display_task(void)
+{
+    display_park_requested = false;
+    if (park_eg) xEventGroupClearBits(park_eg, PARK_DISPLAY);
+}
+
 /* Warm ("soft") reset core, driven from the cpu task (the sole CPU-state writer):
  * re-init the EZ328 peripherals and re-run the 68k reset vector WITHOUT clearing RAM,
  * so storage databases survive and the ROM warm-boots. ASSUMES the display+input tasks
@@ -220,6 +288,9 @@ static void do_warm_reset(void)
  * restore the install traps (installer_os_ready); both then probe the heap. */
 static bool run_br_ready(bool restore)
 {
+    /* UIInitialize is the authoritative gate: the dispatch table resolves earlier,
+     * so probing the heap before the OS finishes UI init can corrupt it. */
+    if (db_is_asleep() || !m68k_ui_initialized()) return false;
     bool ready = restore ? installer_os_ready() : backup_os_ready();
     return ready && installer_probe_heap(&cpu);
 }
@@ -241,7 +312,8 @@ static bool run_br_ready(bool restore)
  * so do the reset INLINE (warm_reset_core) rather than via g_warm_reset_request: that
  * deferred path would unpark then immediately re-park, which the just-woken I/O tasks
  * can't ack within do_warm_reset's 1 s window ("I/O tasks did not park in time"). */
-static backup_result_t run_br_engine(bool restore, const char *name)
+static backup_result_t run_br_engine(bool restore, const char *name,
+                                     bool defer_reset)
 {
     const char *what = restore ? "restore" : "backup";
     g_backup.phase = BR_RUNNING;
@@ -252,10 +324,16 @@ static backup_result_t run_br_engine(bool restore, const char *name)
         : backup_run_to_sd(&cpu, name, &ok, &fail, &skipped);
     g_backup.ok = ok; g_backup.fail = fail; g_backup.skipped = skipped;
     g_backup.last = r; g_backup.phase = BR_DONE;
-    ESP_LOGI(TAG, "%s complete: %d ok, %d failed, %d skipped (%s)",
-             what, ok, fail, skipped, backup_result_str(r));
-    if (restore && (need_reset || ok > 0 || fail > 0))
-        warm_reset_core();             /* tasks already parked by the caller */
+    ESP_LOGI(TAG, "%s complete: %d ok, %d failed, %d skipped (%s)%s",
+             what, ok, fail, skipped, backup_result_str(r),
+             (restore && defer_reset && (need_reset || ok > 0 || fail > 0))
+                 ? " — reset deferred" : "");
+    if (restore && (need_reset || ok > 0 || fail > 0)) {
+        if (!defer_reset) {
+            warm_reset_core();         /* tasks already parked by the caller */
+            g_post_restore_save = true; /* commit the restored RAM after boot */
+        }
+    }
     return r;
 }
 
@@ -282,7 +360,7 @@ static void run_sd_op(int kind, const char *name)
         ESP_LOGW(TAG, "%s: I/O tasks did not park; aborting (retry)", what);
         return;
     }
-    run_br_engine(restore, name);
+    run_br_engine(restore, name, false);
     unpark_io_tasks();
 }
 
@@ -353,7 +431,7 @@ static void run_br_with_confirm(bool restore)
     /* Run the engine (it mounts/unmounts the SD itself). Show a holding message first
      * since the engine blocks for seconds with no panel update. */
     display_show_message(restore ? "RESTORING\n\nPLEASE WAIT" : "BACKING UP\n\nPLEASE WAIT");
-    backup_result_t r = run_br_engine(restore, NULL);
+    backup_result_t r = run_br_engine(restore, NULL, false);
 
     char m[48];
     if (r == BACKUP_OK) snprintf(m, sizeof(m), "%s DONE\n\n%d OK %d FAIL", what, g_backup.ok, g_backup.fail);
@@ -375,6 +453,13 @@ static void run_br_with_confirm(bool restore)
  * bump just re-sleeps. Called once per batch from the CPU task. */
 static void maybe_enter_light_sleep(void)
 {
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+    /* PaperS3's power button is owned by the PMS150G power controller, not a
+     * plain GPIO like the M5Paper's GPIO38. Keep the emulated Palm's STOP state
+     * but do not put the ESP32 into light sleep until the PaperS3 power path is
+     * implemented. */
+    return;
+#endif
     if (!park_eg || !db_is_asleep() || !cpu.regs.stopped)
         return;
 
@@ -428,6 +513,465 @@ static void maybe_enter_light_sleep(void)
     unpark_io_tasks();
 }
 
+/* Host POWER button: persist the emulated RAM, show the status over the Palm
+ * screen area, then drop the ESP32 into deep sleep. The PaperS3 has no power
+ * button (only the EN/reset pin), so deep sleep is the "off" state; pressing
+ * reset boots again and main.c restores the saved RAM. Never returns. */
+static void host_power_off(void)
+{
+    ESP_LOGI(TAG, "POWER button: saving RAM, then deep sleep");
+    const bool parked = park_io_tasks(1000);
+    if (parked)
+        display_show_message("SAVING...\n\nPLEASE WAIT");
+
+    state_store_result_t sr = state_store_save_ram();
+    ESP_LOGI(TAG, "power-off state save: %s (seq %lu)",
+             state_store_result_str(sr), (unsigned long)state_store_last_seq());
+
+    if (parked) {
+        display_show_message(sr == STATE_OK
+                             ? "POWER OFF\n\nPRESS RESET\nTO START"
+                             : "SAVE FAILED\n\nPOWER OFF");
+        vTaskDelay(pdMS_TO_TICKS(1500));
+    }
+    esp_deep_sleep_start();
+}
+
+/* ------------------------------------------------------------------ *
+ *  Host menu (MENU overlay + /install browser + PDB/PRC installer)
+ *
+ *  All of this runs on the cpu task while g_emu_paused is set: the page state
+ *  machine is pure (components/hostui), while the SD/install/save side effects
+ *  stay here. Only the display task is parked for a redraw; input keeps
+ *  sampling so taps are queued rather than lost behind the e-ink push.
+ * ------------------------------------------------------------------ */
+
+static void menu_free_pending(void)
+{
+    if (g_menu_img) {
+        heap_caps_free(g_menu_img);
+        g_menu_img = NULL;
+    }
+    g_menu_img_size = 0;
+}
+
+/* Render the current page and push it. A2 is used for navigation; every 10th
+ * fast frame and all open/close/result frames use GC16 to clear residue. */
+static void menu_render(bool clean)
+{
+    if (!clean && ++g_menu_fast_draws >= 10) clean = true;
+    if (clean) g_menu_fast_draws = 0;
+
+    hostui_render(g_ui, g_menu_fb);
+    if (!park_display_task(1000)) {
+        ESP_LOGW(TAG, "menu: display task did not park; redraw skipped");
+        return;
+    }
+    display_show_screen(g_menu_fb, clean);
+    unpark_display_task();
+}
+
+static void menu_render_quality(void)
+{
+    g_menu_fast_draws = 0;
+    hostui_render(g_ui, g_menu_fb);
+    if (!park_display_task(1000)) {
+        ESP_LOGW(TAG, "menu: display task did not park; quality redraw skipped");
+        return;
+    }
+    display_show_screen_quality(g_menu_fb);
+    unpark_display_task();
+}
+
+static void menu_open(void)
+{
+    if (g_host_menu_active) return;
+    if (!g_ui || !g_menu_fb || !g_menu_scan) {
+        ESP_LOGE(TAG, "MENU unavailable (PSRAM buffers not allocated)");
+        return;
+    }
+    g_emu_paused = true;
+    g_host_menu_active = true;
+    menu_free_pending();
+
+    hostui_enter(g_ui);
+    char l3[40], l4[40];
+    snprintf(l3, sizeof l3, "JIT %s", g_m68k_accel_mode ? "ON" : "OFF");
+    unsigned psram_mb = (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) /
+                                   (1024u * 1024u));
+    snprintf(l4, sizeof l4, "SEQ %lu PSRAM %uM",
+             (unsigned long)state_store_last_seq(), psram_mb);
+    hostui_set_about(g_ui, "DRAGONFRUIT-S3", "PALM IIIX 3.1", l3, l4);
+
+    menu_render(true);
+    ESP_LOGI(TAG, "menu: emulation paused");
+}
+
+static void menu_close(void)
+{
+    if (g_restore_reboot_pending) {
+        ESP_LOGW(TAG, "menu close blocked: restore reboot pending");
+        return;
+    }
+    menu_free_pending();
+    g_menu_fast_draws = 0;
+
+    const bool parked = park_display_task(1000);
+    if (!parked)
+        ESP_LOGW(TAG, "menu: display task did not park on close; restarting repaint anyway");
+    display_resume_after_wake();      /* full GC16 frame + bars */
+    g_host_menu_active = false;
+    g_emu_paused = false;
+    if (parked) unpark_display_task();
+    ESP_LOGI(TAG, "menu: emulation resumed");
+}
+
+static void menu_scan(void)
+{
+    menu_render(false);               /* the BUSY page set by hostui_tap */
+
+    int n = installer_list_dir("/install", g_menu_scan, HOSTUI_MAX_ENTRIES);
+    if (n == -2) {
+        hostui_set_result(g_ui, false, "SD ERROR", "CHECK THE CARD", "",
+                          HOSTUI_BACK_FILES);
+        menu_render(false);
+        return;
+    }
+    if (n < 0) n = 0;                 /* missing /install -> empty list */
+
+    hostui_clear_entries(g_ui);
+    int added = 0;
+    for (int i = 0; i < n; i++) {
+        if (!g_menu_scan[i].installable) continue;
+        if (!hostui_add_entry(g_ui, g_menu_scan[i].name, g_menu_scan[i].size))
+            break;
+        added++;
+    }
+    hostui_files_ready(g_ui);
+    ESP_LOGI(TAG, "menu: %d installable file(s) in /install", added);
+    menu_render(false);
+}
+
+static void menu_prepare(void)
+{
+    menu_render(false);
+
+    if (g_ui->file_size > INSTALL_MAX_FILE_BYTES) {
+        char l2[40];
+        snprintf(l2, sizeof l2, "MAX %uK", (unsigned)(INSTALL_MAX_FILE_BYTES / 1024));
+        hostui_set_result(g_ui, false, "TOO BIG", g_ui->file_name, l2,
+                          HOSTUI_BACK_FILES);
+        menu_render(false);
+        return;
+    }
+
+    char path[192];
+    snprintf(path, sizeof path, "/install/%s", g_ui->file_name);
+    size_t sz = 0;
+    uint8_t *buf = installer_read_file(path, &sz);
+    if (!buf) {
+        hostui_set_result(g_ui, false, "READ FAILED", g_ui->file_name, "",
+                          HOSTUI_BACK_FILES);
+        menu_render(false);
+        return;
+    }
+
+    char db[32] = { 0 };
+    if (!installer_peek_image(buf, sz, db)) {
+        heap_caps_free(buf);
+        hostui_set_result(g_ui, false, "NOT A PALM DB", g_ui->file_name, "",
+                          HOSTUI_BACK_FILES);
+        menu_render(false);
+        return;
+    }
+
+    /* A sleeping Palm cannot answer DmFindDatabase nor accept the install. */
+    if (db_is_asleep()) wake_emulated_device();
+    bool replace = installer_db_exists(&cpu, db);
+
+    menu_free_pending();
+    g_menu_img = buf;
+    g_menu_img_size = sz;
+    hostui_set_confirm(g_ui, g_ui->file_name, (uint32_t)sz, db, replace);
+    menu_render(false);
+}
+
+static void menu_install(void)
+{
+    menu_render(false);
+
+    if (!g_menu_img) {
+        hostui_set_result(g_ui, false, "NO FILE", "", "", HOSTUI_BACK_FILES);
+        menu_render(false);
+        return;
+    }
+    if (g_install.phase == INST_WAIT || g_install.phase == INST_RUN) {
+        hostui_set_result(g_ui, false, "PLEASE WAIT", "AUTO-INSTALL BUSY", "",
+                          HOSTUI_BACK_FILES);
+        menu_free_pending();
+        menu_render(false);
+        return;
+    }
+
+    if (db_is_asleep()) wake_emulated_device();
+    bool ready = installer_os_ready() && m68k_ui_initialized();
+    if (ready) ready = installer_probe_heap(&cpu);
+    if (!ready) {
+        hostui_set_result(g_ui, false, "NOT READY", "PALM OS IS STILL", "BOOTING",
+                          HOSTUI_BACK_FILES);
+        menu_free_pending();
+        menu_render(false);
+        return;
+    }
+
+    char db[32] = { 0 };
+    installer_result_t r = installer_install_image(&cpu, g_menu_img,
+                                                   g_menu_img_size, db);
+    menu_free_pending();
+
+    if (r == INSTALLER_OK) {
+        installer_refresh_launcher(&cpu);
+        hostui_set_result(g_ui, true, "INSTALLED", db, "", HOSTUI_BACK_FILES);
+        menu_render(false);
+    } else if (r == INSTALLER_NEEDS_RESET) {
+        hostui_set_result(g_ui, true, "INSTALLED", db, "RESTARTING...",
+                          HOSTUI_BACK_FILES);
+        menu_render(true);
+        menu_close();
+        do_warm_reset();              /* update every cached DB reference */
+    } else {
+        char l2[40], l3[40];
+        snprintf(l2, sizeof l2, "%s", installer_result_str(r));
+        snprintf(l3, sizeof l3, "STEP %d ERR %04X",
+                 g_installer_last_fail_step, g_installer_last_dm_err);
+        hostui_set_result(g_ui, false, "INSTALL FAILED", l2, l3,
+                          HOSTUI_BACK_FILES);
+        menu_render(false);
+    }
+}
+
+static void menu_save(void)
+{
+    menu_render(false);               /* the BUSY page set by hostui_tap */
+    state_store_result_t sr = state_store_save_ram();
+
+    char l2[40];
+    if (sr == STATE_OK)
+        snprintf(l2, sizeof l2, "SEQ %lu", (unsigned long)state_store_last_seq());
+    else
+        snprintf(l2, sizeof l2, "%s", state_store_result_str(sr));
+    hostui_set_result(g_ui, sr == STATE_OK,
+                      sr == STATE_OK ? "SAVED" : "SAVE FAILED", "RAM IMAGE", l2,
+                      HOSTUI_BACK_MENU);
+    if (sr == STATE_OK) g_post_restore_save = false;   /* manual commit supersedes */
+    ESP_LOGI(TAG, "menu save: %s", state_store_result_str(sr));
+    menu_render(true);
+}
+
+/* Drop taps/keys that landed while a blocking SD operation ran. */
+static void menu_flush_events(void)
+{
+    int16_t x, y;
+    int key;
+    while (input_pop_menu_tap(&x, &y)) {}
+    while (input_pop_menu_key(&key)) {}
+}
+
+/* Wake a sleeping Palm, then require the same readiness gate as the console
+ * backup/restore path (UIInitialize + heap probe). */
+static bool menu_br_ready(bool restore)
+{
+    if (db_is_asleep()) wake_emulated_device();
+    return run_br_ready(restore);
+}
+
+static void menu_backup(void)
+{
+    menu_render(false);               /* the BUSY page set by hostui_tap */
+    menu_free_pending();
+
+    if (g_install.phase == INST_WAIT || g_install.phase == INST_RUN) {
+        hostui_set_result(g_ui, false, "PLEASE WAIT", "AUTO-INSTALL BUSY", "",
+                          HOSTUI_BACK_MENU);
+        menu_render(false);
+        return;
+    }
+    if (!menu_br_ready(false)) {
+        hostui_set_result(g_ui, false, "NOT READY", "WAIT FOR LAUNCHER", "",
+                          HOSTUI_BACK_MENU);
+        menu_render(false);
+        return;
+    }
+    if (!park_io_tasks(1000)) {
+        hostui_set_result(g_ui, false, "BUSY", "TRY AGAIN", "", HOSTUI_BACK_MENU);
+        menu_render(false);
+        return;
+    }
+
+    backup_result_t r = run_br_engine(false, NULL, false);
+    unpark_io_tasks();
+    menu_flush_events();
+
+    char l1[40], l2[40];
+    snprintf(l1, sizeof l1, "%d OK %d FAIL", g_backup.ok, g_backup.fail);
+    if (r != BACKUP_OK)
+        snprintf(l2, sizeof l2, "%s", backup_result_str(r));
+    else if (g_backup.skipped > 0)
+        snprintf(l2, sizeof l2, "%d SKIPPED (ROM)", g_backup.skipped);
+    else
+        l2[0] = '\0';
+
+    const char *title = (r != BACKUP_OK) ? "BACKUP FAILED"
+                      : (g_backup.fail > 0) ? "BACKUP PARTIAL" : "BACKUP DONE";
+    hostui_set_result(g_ui, r == BACKUP_OK && g_backup.fail == 0,
+                      title, l1, l2, HOSTUI_BACK_MENU);
+    menu_render(true);
+}
+
+static void menu_restore(void)
+{
+    menu_render(false);
+    menu_free_pending();
+
+    if (g_install.phase == INST_WAIT || g_install.phase == INST_RUN) {
+        hostui_set_result(g_ui, false, "PLEASE WAIT", "AUTO-INSTALL BUSY", "",
+                          HOSTUI_BACK_MENU);
+        menu_render(false);
+        return;
+    }
+    if (!menu_br_ready(true)) {
+        hostui_set_result(g_ui, false, "NOT READY", "WAIT FOR LAUNCHER", "",
+                          HOSTUI_BACK_MENU);
+        menu_render(false);
+        return;
+    }
+    if (!park_io_tasks(1000)) {
+        hostui_set_result(g_ui, false, "BUSY", "TRY AGAIN", "", HOSTUI_BACK_MENU);
+        menu_render(false);
+        return;
+    }
+
+    /* Defer the reset so the result page can show the counts first. Any DB
+     * touched (ok or fail) forces a reboot: install replaces databases in place
+     * and the running OS must not reuse cached LocalIDs. */
+    backup_result_t r = run_br_engine(true, NULL, true);
+    unpark_io_tasks();
+    menu_flush_events();
+
+    char l1[40], l2[40];
+    snprintf(l1, sizeof l1, "%d OK %d FAIL", g_backup.ok, g_backup.fail);
+
+    if (g_backup.ok + g_backup.fail == 0) {
+        hostui_set_result(g_ui, false,
+                          (r == BACKUP_OK) ? "NO BACKUPS" : "RESTORE FAILED",
+                          (r == BACKUP_OK) ? "/BACKUP IS EMPTY" : backup_result_str(r),
+                          (r == BACKUP_OK) ? "" : l1,
+                          HOSTUI_BACK_MENU);
+        menu_render(true);
+        return;
+    }
+
+    g_restore_reboot_pending = true;
+    if (r != BACKUP_OK)
+        snprintf(l2, sizeof l2, "%s", backup_result_str(r));
+    else
+        snprintf(l2, sizeof l2, "STATE SAVED AFTER BOOT");
+    const char *title = (r != BACKUP_OK) ? "RESTORE FAILED"
+                      : (g_backup.fail > 0) ? "RESTORE PARTIAL" : "RESTORE DONE";
+    hostui_set_result(g_ui, r == BACKUP_OK && g_backup.fail == 0,
+                      title, l1, l2, HOSTUI_BACK_REBOOT);
+    menu_render(true);
+}
+
+/* Called from the reboot-only result page. The restore already changed storage
+ * RAM, so this is the only safe way out: warm-reset the emulated Palm and let
+ * the post-boot commit write the restored RAM to /state. */
+static void menu_reboot_after_restore(void)
+{
+    g_restore_reboot_pending = false;
+    g_post_restore_save = true;
+
+    const bool parked = park_io_tasks(1000);
+    if (!parked)
+        ESP_LOGW(TAG, "restore reboot: I/O tasks did not park; proceeding");
+    else {
+        display_show_message("RESTORE DONE\n\nPALM RESETTING...");
+        /* Re-arm the first full repaint and restore the bars/silk; the screen
+         * keeps the message until the rebooting OS sets a new framebuffer. */
+        display_resume_after_wake();
+    }
+
+    warm_reset_core();
+    g_host_menu_active = false;
+    g_emu_paused = false;
+    unpark_io_tasks();
+
+    ESP_LOGI(TAG, "menu: restore committed; warm reset, state save after boot");
+}
+
+static void menu_execute(hostui_cmd_t cmd)
+{
+    switch (cmd) {
+    case HOSTUI_CMD_RESUME:
+        if (g_restore_reboot_pending) {
+            ESP_LOGW(TAG, "restore pending: REBOOT required");
+            break;
+        }
+        menu_close();
+        break;
+    case HOSTUI_CMD_SAVE:    menu_save(); break;
+    case HOSTUI_CMD_REFRESH: menu_render_quality(); break;
+    case HOSTUI_CMD_POWER:   host_power_off(); break;
+    case HOSTUI_CMD_SCAN:    menu_scan(); break;
+    case HOSTUI_CMD_PREPARE: menu_prepare(); break;
+    case HOSTUI_CMD_INSTALL: menu_install(); break;
+    case HOSTUI_CMD_BACKUP:  menu_backup(); break;
+    case HOSTUI_CMD_RESTORE: menu_restore(); break;
+    case HOSTUI_CMD_REBOOT:  menu_reboot_after_restore(); break;
+    case HOSTUI_CMD_NONE:
+    default:                 menu_render(false); break;
+    }
+}
+
+static void menu_service(void)
+{
+    if (g_host_power_req) {
+        g_host_power_req = false;
+        host_power_off();             /* does not return */
+    }
+    if (g_host_resume_req) {
+        g_host_resume_req = false;
+        if (g_restore_reboot_pending) {
+            ESP_LOGW(TAG, "restore pending: REBOOT required");
+            return;
+        }
+        menu_close();
+        return;
+    }
+
+    int16_t x, y;
+    int key;
+    hostui_cmd_t cmd = HOSTUI_CMD_NONE;
+    bool handled = false;
+    if (input_pop_menu_tap(&x, &y)) {
+        cmd = hostui_tap(g_ui, x, y);
+        handled = true;
+        ESP_LOGI(TAG, "menu tap %d,%d -> %d", (int)x, (int)y, (int)cmd);
+    } else if (input_pop_menu_key(&key)) {
+        cmd = hostui_key(g_ui, key);
+        handled = true;
+        ESP_LOGI(TAG, "menu key %d -> %d", key, (int)cmd);
+    }
+    if (!handled) return;
+
+    menu_execute(cmd);
+
+    /* A blocking action (scan/read/install/save/backup/restore) can take
+     * seconds. Drop taps that landed while it ran. */
+    if (cmd != HOSTUI_CMD_NONE)
+        menu_flush_events();
+}
+
 static void cpu_task(void *param)
 {
     const int cycles_per_batch = CYCLES_PER_BATCH;
@@ -443,6 +987,29 @@ static void cpu_task(void *param)
     TickType_t last_yield_tick = meas_last_tick;
 
     for (;;) {
+        /* Host UI: menu (pause), resume, power off. These run before the batch
+         * loop so a paused emulator still services them. */
+        if (g_host_menu_req) {
+            g_host_menu_req = false;
+            if (!g_host_menu_active) menu_open();
+        }
+        if (g_host_menu_active) {
+            menu_service();
+            if (g_host_menu_active) {
+                vTaskDelay(pdMS_TO_TICKS(20));
+                continue;
+            }
+        }
+        if (g_host_resume_req) g_host_resume_req = false;   /* stale toggle */
+        if (g_host_power_req) {
+            g_host_power_req = false;
+            host_power_off();                     /* does not return */
+        }
+        if (g_emu_paused) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+
         const int sub_batch = 4000;
         int remaining = cycles_per_batch;
         while (remaining > 0) {
@@ -644,6 +1211,37 @@ static void cpu_task(void *param)
             g_warm_reset_request = false;
         }
 
+        /* A restore that warm-reset must commit the restored RAM to /state once
+         * the Palm has finished booting; otherwise a later reset would load the
+         * pre-restore snapshot and silently undo the restore. */
+        if (g_post_restore_save &&
+            !db_is_asleep() &&
+            db_lcd_framebuffer_addr() != 0 &&
+            m68k_ui_initialized()) {
+            g_post_restore_save = false;
+            g_state_save_request = true;
+            ESP_LOGI(TAG, "restore: UI is up; committing restored RAM to /state");
+        }
+
+        /* Console `save`: persist the emulated RAM to SD. Wait for the emulated
+         * CPU to STOP (Palm idle) so the storage heap is not captured mid-update;
+         * give up waiting after ~200 ms and snapshot anyway. The POWER button
+         * uses the same save path (host_power_off). */
+        if (g_state_save_request) {
+            static uint32_t save_wait;
+            if (!cpu.regs.stopped && save_wait < 100) {
+                save_wait++;
+            } else {
+                save_wait = 0;
+                g_state_save_request = false;
+                g_post_restore_save = false;
+                state_store_result_t sr = state_store_save_ram();
+                ESP_LOGI(TAG, "state save: %s (seq %lu)",
+                         state_store_result_str(sr),
+                         (unsigned long)state_store_last_seq());
+            }
+        }
+
         /* [sleep diag] Log PLL-off sleep transitions so on-device serial reveals
          * whether/how often the device wakes during deep sleep and what is
          * pending at the wake edge (IPR identifies the source). Edge-triggered,
@@ -664,6 +1262,23 @@ static void cpu_task(void *param)
         /* If the emulated device is in PLL-off sleep, power the ESP32 down into
          * light sleep until the power button is held. Blocks here until wake. */
         maybe_enter_light_sleep();
+
+        /* Once-per-second heartbeat: tells us whether the CPU is progressing,
+         * idling in STOP, or stuck with interrupts pending. */
+        {
+            static TickType_t last_hb_tick = 0;
+            TickType_t hb_now = xTaskGetTickCount();
+            if (last_hb_tick == 0) last_hb_tick = hb_now;
+            if ((hb_now - last_hb_tick) >= pdMS_TO_TICKS(1000)) {
+                last_hb_tick = hb_now;
+                extern dragonball_state_t db;
+                ESP_LOGI(TAG, "HB pc=%08lX stopped=%d pend=%d ipr=%08lX imr=%08lX tctl=%04X cyc=%lu",
+                         (unsigned long)cpu.regs.pc, (int)cpu.regs.stopped,
+                         (int)cpu.regs.pending_irq, (unsigned long)db.ipr,
+                         (unsigned long)db.imr, (unsigned)db.tctl,
+                         (unsigned long)total_cycles);
+            }
+        }
 
         if (total_cycles - last_log_cycles > cycles_per_batch * 2000) {
             uint32_t cyc_delta = total_cycles - last_log_cycles;
@@ -692,15 +1307,12 @@ static void cpu_task(void *param)
             meas_sb_idle = 0;
         }
 
-        /* Yield ~1ms only every ~250ms of wall-clock, not after every ~16k-cycle
-         * batch. The CPU task is pinned to core 1 alone, so this just lets the
-         * core-1 idle task (task watchdog) and any housekeeping run. A per-batch
-         * 1ms delay previously spent ~1/3 of all wall-clock time sleeping at our
-         * ~8 MHz raw speed; even a 25ms cadence cost ~4%. 250ms keeps the idle
-         * task fed well within the 5s task-watchdog window while making the
-         * yield tax negligible (~0.4%). */
+        /* Feed IDLE1 regularly. The original 250 ms cadence is too close to
+         * the task-watchdog edge on the ESP32-S3 (and a STOP idle loop can
+         * spend a long time in one m68k_execute call). 20 ms costs only a few
+         * percent and keeps the watchdog and input path responsive. */
         TickType_t now_y = xTaskGetTickCount();
-        if ((now_y - last_yield_tick) >= pdMS_TO_TICKS(250)) {
+        if ((now_y - last_yield_tick) >= pdMS_TO_TICKS(20)) {
             last_yield_tick = now_y;
             vTaskDelay(1);
         }
@@ -732,7 +1344,7 @@ static void input_task(void *param)
  * onto the 12-bit ADS7846 battery sample the ROM reads (level = sample>>4, dead
  * below ~125). The window below is an honest Li-ion map: a genuinely flat pack
  * lands below the shutdown threshold so Palm OS runs its own low-battery path. */
-#define BAT_ADC_CHANNEL  ADC_CHANNEL_7   /* GPIO35 on ADC1 */
+#define BAT_ADC_CHANNEL  ADC_CHANNEL_2   /* GPIO3 on ADC1 (PaperS3) */
 #define BAT_MV_FULL      4200            /* ~100% -> level ~255 (sample 0xFF0) */
 #define BAT_MV_EMPTY     3300            /* dead  -> level ~110 (< 125 thresh)  */
 #define BAT_LEVEL_FULL   255
@@ -831,18 +1443,33 @@ static void battery_task(void *param)
  * change-DETECTION rate, decoupled from the actual e-ink push rate: a check is a cheap
  * ~3 KB memcmp, while pushes are paced by the panel's waveform via it8951_wait_ready()
  * inside region_load(). Polling fast keeps the quiescence settle in display_refresh()
- * cheap (it costs ~one poll of latency) so a settled redraw appears ~60 ms after Palm
- * stops drawing instead of ~200 ms, while still never showing a half-drawn frame. */
-#define DISPLAY_POLL_MS 60
+ * cheap (it costs ~one poll of latency) so a settled redraw appears ~30 ms after Palm
+ * stops drawing instead of ~60 ms, while still never showing a half-drawn frame. It
+ * runs on core 0, off the emulator core, so 30 ms costs nothing in emulation speed. */
+#define DISPLAY_POLL_MS 30
 
 static void display_task(void *param)
 {
     ESP_LOGI(TAG, "Display task waiting for framebuffer...");
 
     /* Service a waveform benchmark even before the OS programs the framebuffer:
-     * the IT8951 + silkscreen are already up (display_init/display_draw_static in
+     * the EPD + silkscreen are already up (display_init/display_draw_static in
      * app_main), so the timing run does not need a booted Palm. */
     while (db_lcd_framebuffer_addr() == 0) {
+        if (esp32_powersave_requested) {
+            if (park_eg) xEventGroupSetBits(park_eg, PARK_DISPLAY);
+            while (esp32_powersave_requested) vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+        if (display_park_requested) {
+            if (park_eg) xEventGroupSetBits(park_eg, PARK_DISPLAY);
+            while (display_park_requested) vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        if (g_host_menu_active) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
         if (g_wave_benchmark_request) {
             display_run_waveform_benchmark();
             g_wave_benchmark_request = false;
@@ -856,14 +1483,30 @@ static void display_task(void *param)
     bool disp_was_on = true;
     for (;;) {
         if (esp32_powersave_requested) {
-            xEventGroupSetBits(park_eg, PARK_DISPLAY);
+            if (park_eg) xEventGroupSetBits(park_eg, PARK_DISPLAY);
             while (esp32_powersave_requested) vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+        if (display_park_requested) {
+            if (park_eg) xEventGroupSetBits(park_eg, PARK_DISPLAY);
+            while (display_park_requested) vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        /* The host menu owns the screen while it is open; repainting the Palm
+         * framebuffer here would draw over it (and installing changes that
+         * framebuffer behind the overlay). Resume via display_resume_after_wake. */
+        if (g_host_menu_active) {
+            vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
         if (g_wave_benchmark_request) {
             display_run_waveform_benchmark();   /* runs on this task = sole SPI owner */
             g_wave_benchmark_request = false;
             continue;
+        }
+        if (g_host_refresh_req) {
+            g_host_refresh_req = false;
+            if (g_display_enabled) display_force_refresh();
         }
         bool on = g_display_enabled;
         if (on) {
@@ -880,6 +1523,23 @@ static void display_task(void *param)
     }
 }
 
+/* Create a task and make a failure visible. xTaskCreatePinnedToCore's return
+ * used to be ignored: when the internal heap could not supply the 16 KB CPU
+ * stack, the emulated Palm simply never ran and the display waited forever for
+ * a framebuffer. Logging (and halting on the CPU task) turns that into an
+ * actionable boot error. */
+static BaseType_t create_pinned_task(TaskFunction_t fn, const char *name,
+                                     uint32_t stack_bytes, UBaseType_t prio,
+                                     BaseType_t core)
+{
+    BaseType_t r = xTaskCreatePinnedToCore(fn, name, stack_bytes, NULL, prio,
+                                           NULL, core);
+    if (r != pdPASS)
+        ESP_LOGE(TAG, "task '%s' (%u B, core %d) create failed",
+                 name, (unsigned)stack_bytes, (int)core);
+    return r;
+}
+
 void app_main(void)
 {
     /* Reserve the JIT's executable cache first, while the internal D/IRAM (SRAM1)
@@ -887,7 +1547,13 @@ void app_main(void)
      * split it, shrinking the cache and emulation speed. Codegen runs only once
      * the cpu task samples a hot PC, long after this, so the ROM need not be loaded
      * yet. The 68k->Xtensa burst JIT is interpreter-primary; set g_m68k_accel_mode
-     * = 0 for the pure interpreter. */
+     * = 0 for the pure interpreter.
+     *
+     * The execmem backend now covers the ESP32-S3 as well as the classic ESP32:
+     * S3 D/IRAM needs the data-alias write path but no word inversion, and it
+     * probes a tiny generated function before enabling anything, so a bad
+     * executable-memory assumption degrades to the interpreter instead of
+     * crashing on the first translated block. */
     g_m68k_accel_mode = 1;
     if (g_m68k_accel_mode)
         m68k_jit_init();
@@ -919,10 +1585,16 @@ void app_main(void)
         static char cfg_text[LAYOUT_CFG_MAX];
         size_t cfg_len = 0;
         config_load_result_t cr = config_load_from_sd(cfg_text, sizeof(cfg_text), &cfg_len);
-        if (cr == CONFIG_OK)
+        if (cr == CONFIG_OK) {
             layout_load(cfg_text, pw, ph);      /* logs applied/invalid itself */
-        else
+        } else {
             layout_use_default(pw, ph);
+            /* Tuck the Palm band under the host top bar, leaving the same gap
+             * above it as the bottom bar leaves below the silk. Only the default
+             * layout is shifted: a custom palm.cfg expresses an explicit
+             * placement and must be left alone. */
+            layout_set_top_inset(DISPLAY_HOST_TOP_INSET + DISPLAY_HOST_PALM_GAP);
+        }
 
         /* Same /palm.cfg also carries the serial-bridge settings (see
          * serial_bridge.h): serial.mode = auto|console|passthrough, serial.baud. */
@@ -943,10 +1615,21 @@ void app_main(void)
         if (display_ok) display_draw_static();
     }
 
+#if DFRUIT_DISPLAY_SMOKE_TEST
+    if (display_ok) {
+        ESP_LOGI(TAG, "M1 display smoke test: showing message and halting");
+        display_show_message("Dragonfruit-S3\n\nHELLO WORLD");
+        for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    ESP_LOGE(TAG, "M1 display smoke test: display_init failed");
+    for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
+#endif
+
     /* The ROM lives on the SD card (/palm.rom), not embedded in the firmware.
      * Load it into PSRAM; on any failure show why on the e-ink and halt — there
-     * is nothing to emulate without a ROM. The SD shares the display's SPI bus,
-     * so this runs after display_init() and unmounts before any task starts. */
+     * is nothing to emulate without a ROM. Keep display_init() first: on the
+     * M5Paper reference target SD shares the display SPI bus; on PaperS3 the SD
+     * uses its own SPI2 bus, but the ordering is harmless. */
     uint8_t *rom_data = NULL;
     size_t   rom_size = 0;
     rom_load_result_t lr = rom_load_from_sd(&rom_data, &rom_size);
@@ -973,14 +1656,40 @@ void app_main(void)
     /* While the display SPI bus is still free (before any task starts), scan the
      * SD's /install directory for PDB/PRC files and buffer them into PSRAM. The
      * cpu task installs them once the OS has booted; files stay in /install and
-     * re-install every boot (the emulated RAM is volatile across a cold boot, so
-     * re-installing is what's wanted — see installer.h). */
-    installer_scan_sd(&g_install.set);
-    g_install.phase = g_install.set.count ? INST_WAIT : INST_IDLE;
-    g_installer_yield = installer_yield_cb;
-
+     * re-install every boot. That model exists because the emulated RAM is
+     * volatile -- but when a persisted RAM image is restored below, the OS
+     * already owns those databases, and re-installing would delete and recreate
+     * them (wiping their data). So the scan is skipped on a resumed boot: a
+     * cold boot (delete /sdcard/state) is the way to (re)run /install. */
     bus_init(rom_data, rom_size);
     dragonball_init();
+
+    /* M5: resume the persisted emulated RAM, the equivalent of a real Palm's
+     * battery-backed RAM. On success the caller warm-boots instead of cold. */
+    state_store_result_t st = state_store_load_ram();
+    const bool resumed = (st == STATE_OK);
+    if (!resumed && st != STATE_NO_IMAGE && st != STATE_NO_SD)
+        ESP_LOGW(TAG, "state image rejected (%s); cold boot", state_store_result_str(st));
+
+    if (!resumed) {
+        installer_scan_sd(&g_install.set);
+        g_install.phase = g_install.set.count ? INST_WAIT : INST_IDLE;
+    }
+    g_installer_yield = installer_yield_cb;
+
+    /* Menu state/canvas/scan scratch live in PSRAM. Keeping them out of the
+     * internal .bss preserves the contiguous block the 16 KB CPU task stack
+     * needs; a failure here only disables the host menu. */
+    g_ui = heap_caps_calloc(1, sizeof(*g_ui), MALLOC_CAP_SPIRAM);
+    g_menu_fb = heap_caps_malloc(HOSTUI_CANVAS_BYTES, MALLOC_CAP_SPIRAM);
+    g_menu_scan = heap_caps_malloc(sizeof(*g_menu_scan) * HOSTUI_MAX_ENTRIES,
+                                   MALLOC_CAP_SPIRAM);
+    if (!g_ui || !g_menu_fb || !g_menu_scan) {
+        ESP_LOGE(TAG, "menu buffer allocation failed; MENU disabled");
+        if (g_ui) { heap_caps_free(g_ui); g_ui = NULL; }
+        if (g_menu_fb) { heap_caps_free(g_menu_fb); g_menu_fb = NULL; }
+        if (g_menu_scan) { heap_caps_free(g_menu_scan); g_menu_scan = NULL; }
+    }
 
     cpup = heap_caps_calloc(1, sizeof(m68k_cpu_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!cpup) { ESP_LOGE(TAG, "CPU alloc fail"); return; }
@@ -993,27 +1702,51 @@ void app_main(void)
     cpu.resume_callback = db_cpu_resume;
     setup_exception_vectors();
 
-    uint32_t init_ssp = bus_read32(0x00000000);
-    uint32_t reset_pc = bus_read32(0x00000004);
+    if (resumed) {
+        /* RAM holds the previous session's storage heap; a warm reset re-runs
+         * the ROM boot code, which finds the databases intact (this is exactly
+         * what the reset button on a real Palm does). */
+        m68k_warm_reset(&cpu);
+        ESP_LOGI(TAG, "CPU: warm boot from RAM image seq=%lu, PC=%08lX",
+                 (unsigned long)state_store_last_seq(),
+                 (unsigned long)cpu.regs.pc);
+    } else {
+        uint32_t init_ssp = bus_read32(0x00000000);
+        uint32_t reset_pc = bus_read32(0x00000004);
 
-    cpu.regs.sr = SR_S | SR_I2 | SR_I1 | SR_I0;
-    cpu.regs.a[7] = init_ssp;
-    cpu.regs.ssp = init_ssp;
-    cpu.regs.pc = reset_pc;
+        cpu.regs.sr = SR_S | SR_I2 | SR_I1 | SR_I0;
+        cpu.regs.a[7] = init_ssp;
+        cpu.regs.ssp = init_ssp;
+        cpu.regs.pc = reset_pc;
 
-    ESP_LOGI(TAG, "CPU: PC=%08lX SSP=%08lX",
-             (unsigned long)cpu.regs.pc,
-             (unsigned long)cpu.regs.a[7]);
+        ESP_LOGI(TAG, "CPU cold boot: PC=%08lX SSP=%08lX",
+                 (unsigned long)cpu.regs.pc,
+                 (unsigned long)cpu.regs.a[7]);
+    }
 
     input_init();
 
     park_eg = xEventGroupCreate();
     if (!park_eg) ESP_LOGW(TAG, "park event group alloc failed; light sleep disabled");
 
-    xTaskCreatePinnedToCore(cpu_task, "cpu", 16384, NULL, 5, NULL, 1);
-    xTaskCreatePinnedToCore(display_task, "display", 8192, NULL, 3, NULL, 0);
-    xTaskCreatePinnedToCore(input_task, "input", 4096, NULL, 4, NULL, 0);
-    xTaskCreatePinnedToCore(battery_task, "battery", 4096, NULL, 2, NULL, 0);
+    ESP_LOGI(TAG, "internal heap before tasks: free=%u largest=%u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+
+    BaseType_t cpu_task_ok = create_pinned_task(cpu_task, "cpu", 16384, 5, 1);
+    if (cpu_task_ok != pdPASS) {
+        ESP_LOGW(TAG, "retrying CPU task with a 12 KB stack");
+        cpu_task_ok = create_pinned_task(cpu_task, "cpu", 12288, 5, 1);
+    }
+    if (cpu_task_ok != pdPASS) {
+        ESP_LOGE(TAG, "CPU task creation failed; halting");
+        if (display_ok)
+            display_show_message("CPU TASK FAILED\n\nOUT OF MEMORY\n\nRESET");
+        for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    (void)create_pinned_task(display_task, "display", 8192, 3, 0);
+    (void)create_pinned_task(input_task, "input", 4096, 4, 0);
+    (void)create_pinned_task(battery_task, "battery", 4096, 2, 0);
 
     debug_console_start();   /* serial command console on UART0 */
     serial_bridge_init(serial_mode, serial_baud);  /* shares UART0; parks the console while bridging */

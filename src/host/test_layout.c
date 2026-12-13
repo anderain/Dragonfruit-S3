@@ -108,6 +108,61 @@ int main(void)
         }
     }
 
+    /* --- row-affine fast path must reproduce the per-pixel inverse exactly --- */
+    {
+        static const struct { region_rot_t rot; int sx, sy; } cases[] = {
+            { ROT_0, 3, 3 }, { ROT_90, 3, 3 }, { ROT_180, 2, 4 }, { ROT_270, 4, 2 },
+        };
+        for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+            region_t r = { .kind = REGION_SCREEN, .palm_x = 3, .palm_y = 11,
+                           .palm_w = 160, .palm_h = 160, .panel_x = 8, .panel_y = 4,
+                           .scale_x = (uint8_t)cases[c].sx,
+                           .scale_y = (uint8_t)cases[c].sy,
+                           .rot = cases[c].rot };
+            int bw, bh;
+            layout_region_box(&r, &bw, &bh);
+            int bad = 0;
+            for (int row = 0; row < bh && !bad; row++) {
+                layout_row_map_t m;
+                if (!layout_region_row_map(&r, row, &m)) {
+                    CHECK(0, "row_map rot%d row %d returned false", (int)cases[c].rot, row);
+                    break;
+                }
+                int var = m.start;
+                for (int ox = 0; ox < bw; ox++) {
+                    int got_x = m.fixed_is_x ? m.fixed : var;
+                    int got_y = m.fixed_is_x ? var : m.fixed;
+                    int want_x, want_y;
+                    layout_region_panel_to_palm(&r, r.panel_x + ox, r.panel_y + row,
+                                                &want_x, &want_y);
+                    if (got_x != want_x || got_y != want_y) {
+                        CHECK(0, "row_map rot%d (%d,%d) -> palm(%d,%d) want (%d,%d)",
+                              (int)cases[c].rot, ox, row, got_x, got_y, want_x, want_y);
+                        bad = 1;
+                        break;
+                    }
+                    if ((ox + 1) % m.period == 0) {
+                        var += m.step;
+                        if (var < m.var_lo)      var = m.var_lo;
+                        else if (var > m.var_hi) var = m.var_hi;
+                    }
+                }
+            }
+        }
+        /* Out-of-box rows must be rejected. */
+        layout_row_map_t m;
+        {
+            region_t r = { .kind = REGION_SCREEN, .palm_x = 0, .palm_y = 0,
+                           .palm_w = 160, .palm_h = 160, .panel_x = 0, .panel_y = 0,
+                           .scale_x = 3, .scale_y = 3, .rot = ROT_90 };
+            int bw, bh;
+            layout_region_box(&r, &bw, &bh);
+            CHECK(!layout_region_row_map(&r, -1, &m) &&
+                  !layout_region_row_map(&r, bh, &m),
+                  "row_map should reject out-of-box rows");
+        }
+    }
+
     /* ---- upright host layout: ROT_0 stack, screen above the silkscreen ---- */
     {
         layout_use_default_upright(480, 660);

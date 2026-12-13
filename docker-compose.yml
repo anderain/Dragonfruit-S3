@@ -1,6 +1,7 @@
-# Build the Dragonfruit (Palm IIIx emulator) firmware in a reproducible ESP-IDF
-# container. Flashing is done from the Windows host (see flash.ps1) because
-# Docker Desktop on Windows cannot pass through COM/USB serial ports.
+# Build the Dragonfruit-S3 (Palm IIIx emulator for M5Stack PaperS3) firmware in
+# a reproducible ESP-IDF container. Flashing is done from the Windows host (see
+# flash.ps1) because Docker Desktop on Windows cannot pass through COM/USB
+# serial ports.
 #
 #   docker compose run --rm idf                 # build (default)
 #   docker compose run --rm idf idf.py fullclean # clean
@@ -13,7 +14,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: dragonfruit-idf:release-v6.0
+    image: dragonfruit-s3-idf:latest
     # Bind-mount the repo so build artifacts land in ./build on the host.
     volumes:
       - .:/project

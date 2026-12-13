@@ -40,6 +40,15 @@ void bus_init(const uint8_t *rom_data, size_t rom_sz)
     }
     ESP_LOGI(TAG, "Emulated RAM: %u KB at %p", BUS_RAM_SIZE / 1024, g_bus_ram);
 
+    bus_ram_cold_clear();
+}
+
+void bus_ram_cold_clear(void)
+{
+    if (!g_bus_ram) return;
+
+    memset(g_bus_ram, 0, BUS_RAM_SIZE);
+
     /*
      * Copy reset vectors from ROM into RAM address 0.
      * At power-on the MC68EZ328 maps ROM across the whole address space
@@ -47,11 +56,13 @@ void bus_init(const uint8_t *rom_data, size_t rom_sz)
      * Rather than emulating the full chip-select remap, we pre-populate the
      * 8-byte reset vector area in RAM from the ROM image.
      */
-    if (g_bus_rom && rom_sz >= 8)
+    if (g_bus_rom && rom_size >= 8)
         memcpy(g_bus_ram, g_bus_rom, 8);
 }
 
 uint8_t *bus_ram_ptr(void) { return g_bus_ram; }
+const uint8_t *bus_rom_ptr(void) { return g_bus_rom; }
+uint32_t bus_rom_size(void) { return rom_size; }
 
 /* --- Slow path: peripherals + the MC68EZ328 "ROM mapped across the whole
  * address space" default (Palm OS local IDs are direct addresses that rely on

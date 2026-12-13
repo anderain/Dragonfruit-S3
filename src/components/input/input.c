@@ -1,8 +1,11 @@
 #include "input.h"
 #include "dragonball.h"
+#include "display.h"
 #include "layout.h"
 #include "touch_config.h"
 #include "palm_config.h"
+#include "paper_touch.h"
+#include "sdkconfig.h"
 #include "driver/i2c_master.h"
 #include "driver/gpio.h"
 #include "esp_log.h"
@@ -13,6 +16,32 @@
 #include <string.h>
 
 static const char *TAG = "input";
+
+/* main.c: host-UI request flags (top/bottom bar buttons). The cpu/display tasks
+ * service them; see display_host_hit(). */
+extern volatile bool g_host_menu_active;
+extern volatile bool g_host_menu_req;
+extern volatile bool g_host_refresh_req;
+extern volatile bool g_host_power_req;
+extern volatile bool g_host_resume_req;
+
+/* Dispatch a host-bar tap. App buttons inject the same virtual-chars the real
+ * hardware buttons send; the ROM's Button preferences map them to apps. */
+static void host_action_dispatch(host_action_t act)
+{
+    switch (act) {
+    case HOST_ACT_MENU:      g_host_menu_req = true;    break;
+    case HOST_ACT_REFRESH:   g_host_refresh_req = true; break;
+    case HOST_ACT_POWER:     g_host_power_req = true;   break;
+    case HOST_ACT_DATEBOOK:  input_inject_key(0x0204, 0, 0); break;  /* vchrHard1 */
+    case HOST_ACT_ADDRESS:   input_inject_key(0x0205, 0, 0); break;  /* vchrHard2 */
+    case HOST_ACT_TODO:      input_inject_key(0x0206, 0, 0); break;  /* vchrHard3 */
+    case HOST_ACT_MEMO:      input_inject_key(0x0207, 0, 0); break;  /* vchrHard4 */
+    case HOST_ACT_PAGE_UP:   input_inject_key(0x000B, 0, 0); break;  /* vchrPageUp */
+    case HOST_ACT_PAGE_DOWN: input_inject_key(0x000C, 0, 0); break;  /* vchrPageDown */
+    default: break;
+    }
+}
 
 /* Pen events flow input_poll() (touch task) -> CPU task, which injects them
  * into Palm OS via the EvtEnqueuePenPoint ROM trap. We do NOT drive the raw
@@ -26,6 +55,43 @@ static QueueHandle_t pen_queue = NULL;
 
 #define KEY_QUEUE_LEN 8
 static QueueHandle_t key_queue = NULL;
+
+#define MENU_TAP_QUEUE_LEN 8
+#define MENU_KEY_QUEUE_LEN 4
+static QueueHandle_t menu_tap_queue = NULL;
+static QueueHandle_t menu_key_queue = NULL;
+
+static void menu_push_tap(int16_t x, int16_t y)
+{
+    if (!menu_tap_queue) return;
+    int16_t p[2] = { x, y };
+    xQueueSend(menu_tap_queue, p, 0);
+}
+
+static void menu_push_key(int key)
+{
+    if (!menu_key_queue) return;
+    xQueueSend(menu_key_queue, &key, 0);
+}
+
+bool input_pop_menu_tap(int16_t *x, int16_t *y)
+{
+    if (!menu_tap_queue) return false;
+    int16_t p[2];
+    if (xQueueReceive(menu_tap_queue, p, 0) != pdTRUE) return false;
+    if (x) *x = p[0];
+    if (y) *y = p[1];
+    return true;
+}
+
+bool input_pop_menu_key(int *key)
+{
+    if (!menu_key_queue) return false;
+    int k;
+    if (xQueueReceive(menu_key_queue, &k, 0) != pdTRUE) return false;
+    if (key) *key = k;
+    return true;
+}
 
 static void pen_push(int16_t x, int16_t y, bool pen_up)
 {
@@ -107,7 +173,13 @@ int input_pop_br_request(void)
 
 bool input_button_held(int which)
 {
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+    /* PaperS3 has no M5Paper-style UP/DOWN side buttons. */
+    (void)which;
+    return false;
+#else
     return !gpio_get_level(which ? PIN_BTN_R : PIN_BTN_L);
+#endif
 }
 
 /* Panel<->Palm mapping lives in components/layout (shared with display.c, the
@@ -252,6 +324,27 @@ static void gt911_sync_sensitivity(void)
 
 esp_err_t input_init(void)
 {
+    menu_tap_queue = xQueueCreate(MENU_TAP_QUEUE_LEN, sizeof(int16_t) * 2);
+    if (!menu_tap_queue) ESP_LOGE(TAG, "menu tap queue alloc failed");
+    menu_key_queue = xQueueCreate(MENU_KEY_QUEUE_LEN, sizeof(int));
+    if (!menu_key_queue) ESP_LOGE(TAG, "menu key queue alloc failed");
+
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+    /* PaperS3 touch is owned by M5GFX's GT911 driver (the same I2C1 bus the
+     * panel backend initialized). input_poll() reads it through
+     * paper_touch_read(); there is no second I2C master and no side-button
+     * matrix on this board. */
+    pen_queue = xQueueCreate(PEN_QUEUE_LEN, sizeof(input_pen_event_t));
+    if (!pen_queue)
+        ESP_LOGE(TAG, "pen queue alloc failed");
+
+    key_queue = xQueueCreate(KEY_QUEUE_LEN, sizeof(input_key_event_t));
+    if (!key_queue)
+        ESP_LOGE(TAG, "key queue alloc failed");
+
+    ESP_LOGI(TAG, "Input ready (M5GFX GT911)");
+    return ESP_OK;
+#else
     i2c_master_bus_config_t bus_conf = {
         .i2c_port = I2C_NUM_0,
         .sda_io_num = PIN_SDA,
@@ -343,6 +436,7 @@ esp_err_t input_init(void)
 
     ESP_LOGI(TAG, "Input ready (touch=%s)", gt911_found ? "yes" : "no");
     return ESP_OK;
+#endif
 }
 
 #define BR_HOLD_MS   1000     /* hold >= this -> backup/restore request */
@@ -396,8 +490,113 @@ static void handle_hold_button(bool pressed, bool *last, TickType_t *press_tick,
     *last = pressed;
 }
 
+/* Convert one panel-space touch sample into Palm pen events. Used by both the
+ * M5Paper GT911 path and the PaperS3 M5GFX touch path. */
+static void handle_panel_point(bool touched, int eink_x, int eink_y)
+{
+    int palm_x, palm_y;
+    if (touched && layout_panel_to_palm(eink_x, eink_y, &palm_x, &palm_y)) {
+        if (!last_pen_down) {
+            pen_push((int16_t)palm_x, (int16_t)palm_y, false);
+            ESP_LOGI(TAG, "pen DOWN eink=%d,%d palm=%d,%d",
+                     eink_x, eink_y, palm_x, palm_y);
+            last_pen_down = true;
+        } else if (palm_x != last_px || palm_y != last_py) {
+            pen_push((int16_t)palm_x, (int16_t)palm_y, false);
+        }
+        last_px = (int16_t)palm_x;
+        last_py = (int16_t)palm_y;
+    } else if (last_pen_down) {
+        pen_push(-1, -1, true);
+        last_pen_down = false;
+        last_px = last_py = -1;
+    }
+}
+
 void input_poll(void)
 {
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+    int eink_x = 0, eink_y = 0;
+    const bool touched = paper_touch_read(&eink_x, &eink_y);
+    static bool host_down;
+    static bool menu_prev;
+
+    /* Entering the menu invalidates an in-flight Palm stroke: the menu owns the
+     * screen until it closes, and a stale last_pen_down would swallow the first
+     * post-menu tap. */
+    if (g_host_menu_active && !menu_prev) {
+        if (last_pen_down) pen_push(-1, -1, true);
+        last_pen_down = false;
+        last_px = last_py = -1;
+    }
+    menu_prev = g_host_menu_active;
+
+    /* Menu is showing (emulation paused): host bar buttons still work, and a tap
+     * on the Palm screen is routed to the menu state machine. The input task is
+     * NOT parked while the menu redraws, so taps are not lost behind e-ink. */
+    if (g_host_menu_active) {
+        if (touched) {
+            host_action_t act = display_host_hit(eink_x, eink_y);
+            if (act != HOST_ACT_NONE) {
+                if (!host_down) {
+                    host_down = true;
+                    switch (act) {
+                    case HOST_ACT_MENU:      g_host_resume_req = true; break;
+                    case HOST_ACT_REFRESH:   menu_push_key(INPUT_MENU_KEY_REFRESH); break;
+                    case HOST_ACT_PAGE_UP:   menu_push_key(INPUT_MENU_KEY_UP); break;
+                    case HOST_ACT_PAGE_DOWN: menu_push_key(INPUT_MENU_KEY_DOWN); break;
+                    case HOST_ACT_POWER:     g_host_power_req = true; break;
+                    default: break;          /* app buttons are inert in the menu */
+                    }
+                }
+                return;
+            }
+
+            int palm_x, palm_y;
+            if (layout_panel_to_palm(eink_x, eink_y, &palm_x, &palm_y) &&
+                palm_y < 160) {
+                if (!host_down) {
+                    host_down = true;
+                    menu_push_tap((int16_t)palm_x, (int16_t)palm_y);
+                }
+            } else if (!host_down) {
+                host_down = true;        /* swallow a dead-space press */
+            }
+            return;
+        }
+        if (host_down) host_down = false;
+        return;
+    }
+
+    /* Host UI bars live outside every Palm region, so a tap there must never
+     * reach the emulated digitizer. Hold the press until release so dragging
+     * off a button can't start a half-formed Palm stroke. */
+    if (touched) {
+        host_action_t act = display_host_hit(eink_x, eink_y);
+        if (act != HOST_ACT_NONE) {
+            if (!host_down) {
+                host_down = true;
+                if (last_pen_down) {              /* close any stroke in flight */
+                    pen_push(-1, -1, true);
+                    last_pen_down = false;
+                    last_px = last_py = -1;
+                }
+                host_action_dispatch(act);
+                ESP_LOGI(TAG, "host button %d eink=%d,%d", (int)act, eink_x, eink_y);
+            }
+            return;
+        }
+    }
+    if (host_down) {
+        if (touched) return;                      /* drag-out: keep swallowing */
+        host_down = false;
+        return;                                   /* release edge: no pen-up needed */
+    }
+
+    handle_panel_point(touched, eink_x, eink_y);
+    return;
+#endif
+
     /* --- Touch --- */
     if (gt911_found) {
         uint8_t status = 0;

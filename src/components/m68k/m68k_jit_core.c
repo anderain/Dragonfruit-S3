@@ -275,9 +275,11 @@ void m68k_execute_jit(m68k_cpu_t *cpu, int target_cycles)
     cpu->regs.cycles_executed = cyc;
 
     /* Periodic JIT telemetry: native vs interpreted cycle split + live block count.
-     * Pairs with the "EMU x.xx MHz" readout in cpu_task. */
+     * Pairs with the "EMU x.xx MHz" readout in cpu_task. Every 16K calls (a few
+     * seconds) - often enough to watch the split settle, rare enough that the
+     * UART line (~5 ms at 115200) stays off the hot path. */
     static uint32_t dbg_n;
-    if ((++dbg_n & 0x3FF) == 0) {
+    if ((++dbg_n & 0x3FFF) == 0) {
         uint64_t tot = g_jit_blk_runs + g_jit_fb_ops;
         ESP_LOGI(TAG, "native_cyc=%llu interp_cyc=%llu native=%u%% blocks=%d evict=%lu %s drops=%lu",
                  g_jit_blk_runs, g_jit_fb_ops,

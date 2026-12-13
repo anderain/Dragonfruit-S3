@@ -37,6 +37,9 @@ extern volatile bool g_warm_reset_request;   /* main.c: cpu task services a warm
  * cpu task to service. */
 extern backup_runtime_t g_backup;
 
+/* M5: `save` requests a whole-RAM snapshot (main.c services it on the cpu task). */
+extern volatile bool g_state_save_request;
+
 static const char *TAG = "console";
 
 #define CONSOLE_UART  CONFIG_ESP_CONSOLE_UART_NUM
@@ -68,6 +71,7 @@ static void cmd_help(void)
     REPLY("  install [list|now|status]  PDB/PRC auto-install from /install");
     REPLY("  backup [NAME|status]       back up RAM DBs to SD /backup (NAME = one DB)");
     REPLY("  restore [NAME|status]      install DBs from SD /backup (NAME = one file)");
+    REPLY("  save           persist emulated RAM to SD (resumes on next boot)");
     REPLY("  reset          warm-reset the emulated Palm (databases preserved)");
 }
 
@@ -202,7 +206,7 @@ static void cmd_fb(void)
 }
 
 /* Stream the 160x160 1bpp Palm framebuffer as hex (one "FB:" line per 20-byte row)
- * so a host script can reconstruct/render the screen for autonomous UI testing. */
+ * so a host tool can reconstruct/render the screen for inspection. */
 static void cmd_fbdump(void)
 {
     uint32_t fb = db_lcd_framebuffer_addr();
@@ -328,6 +332,10 @@ static void dispatch(char *line)
         cmd_br(BR_REQ_BACKUP, strtok(NULL, ""));   /* rest of line = optional DB name */
     } else if (strcmp(cmd, "restore") == 0) {
         cmd_br(BR_REQ_RESTORE, strtok(NULL, ""));  /* rest of line = optional /backup filename */
+    } else if (strcmp(cmd, "save") == 0) {
+        if (g_state_save_request) { REPLY("ERR state save already pending"); return; }
+        g_state_save_request = true;
+        REPLY("OK RAM state save requested (see 'emu: state save:' log line)");
     } else if (strcmp(cmd, "reset") == 0) {
         /* Request a warm reset; the cpu task (sole CPU-state writer) services it. */
         g_warm_reset_request = true;
@@ -398,5 +406,6 @@ void debug_console_start(void)
     uart_param_config(CONSOLE_UART, &uart_config);
     uart_vfs_dev_use_driver(CONSOLE_UART);
 
-    xTaskCreatePinnedToCore(console_task, "console", 4096, NULL, 2, NULL, 0);
+    BaseType_t ok = xTaskCreatePinnedToCore(console_task, "console", 4096, NULL, 2, NULL, 0);
+    if (ok != pdPASS) ESP_LOGE(TAG, "console task create failed");
 }

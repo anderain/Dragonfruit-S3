@@ -112,7 +112,8 @@ void serial_bridge_init(int mode, int baud)
     s_mode = mode;
     if (baud > 0) s_baud = baud;
     s_desired = (mode == SERIAL_MODE_PASSTHROUGH);   /* forced bridge starts active */
-    xTaskCreatePinnedToCore(bridge_task, "serbridge", 4096, NULL, 3, &s_task, 0);
+    BaseType_t ok = xTaskCreatePinnedToCore(bridge_task, "serbridge", 4096, NULL, 3, &s_task, 0);
+    if (ok != pdPASS) ESP_LOGE(TAG, "serial bridge task create failed");
     ESP_LOGI(TAG, "init mode=%s baud=%d", serial_bridge_mode_str(mode), s_baud);
 }
 

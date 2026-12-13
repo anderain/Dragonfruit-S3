@@ -4,6 +4,10 @@
 #include <stddef.h>
 #include "esp_err.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define IT8951_MODE_INIT  0
 #define IT8951_MODE_DU    1
 #define IT8951_MODE_GC16  2
@@ -24,6 +28,12 @@ void it8951_load_area_start(uint16_t x, uint16_t y, uint16_t w, uint16_t h);
 void it8951_load_pixels(const uint8_t *data_4bpp, size_t len);
 void it8951_load_end(void);
 void it8951_display_area(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t mode);
+
+/* Push `mode` over the whole requested rectangle WITHOUT the dirty-rect
+ * optimisation (the panel scans it even if it matches the shadow). Specifically
+ * for the host UI's manual refresh: a GC16 over the full panel is the de-ghost
+ * operation, so the area must not shrink to whatever changed. */
+void it8951_display_force(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t mode);
 void it8951_wait_ready(void);
 
 /* Fill an area of the controller image buffer with a solid 4bpp value (0x00 =
@@ -38,3 +48,7 @@ void it8951_fill_area(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint8_t pi
  * resolution) rather than at 10 ms granularity, so it can time the fast modes
  * accurately. Used only by the `wavetime` benchmark, on the display task. */
 int64_t it8951_display_timed(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t mode);
+
+#ifdef __cplusplus
+}
+#endif

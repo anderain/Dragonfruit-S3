@@ -107,6 +107,26 @@ installer_result_t installer_install_image(m68k_cpu_t *cpu,
                                            const uint8_t *image, size_t size,
                                            char *name_out);
 
+/* Read the database name (and validate the header) without installing. Used by
+ * the on-device file browser to show the DB name and warn about replacement.
+ * dbname must be 32 bytes (the Palm DB-name field width); it is always
+ * NUL-terminated on success. */
+bool installer_peek_image(const uint8_t *image, size_t size, char dbname[32]);
+
+/* True if a database called `dbname` exists on card 0. Drives DmFindDatabase, so
+ * it must run on the cpu task with the OS up. Returns false when the OS is not
+ * ready: callers should treat that as "unknown", not "absent". */
+bool installer_db_exists(m68k_cpu_t *cpu, const char *dbname);
+
+/* One /install (or any SD directory) entry for the host file browser. */
+#define INSTALL_ENTRY_NAME_MAX 128
+typedef struct {
+    char     name[INSTALL_ENTRY_NAME_MAX];
+    uint32_t size;
+    uint8_t  is_dir;
+    uint8_t  installable;      /* .prc / .pdb / .pqa */
+} install_dir_entry_t;
+
 /* Cheap, read-only precondition for installing: the device is awake, the LCD is
  * up, and every trap the engine needs resolves into ROM. NECESSARY but NOT
  * sufficient — the dispatch table is populated before the memory manager is
@@ -193,4 +213,17 @@ installer_pump_result_t installer_pump(install_set_t *set, m68k_cpu_t *cpu,
  * SD window (display SPI bus free, before the tasks start). Files are left in
  * place and re-scanned/re-installed every boot (see the file header). */
 int installer_scan_sd(install_set_t *set);
+
+/* List a directory for the on-device browser. `path` is relative to the SD mount
+ * point ("/install", "/", ...). Returns the number of entries written, -1 if the
+ * directory is absent / cannot be opened, or -2 if the card cannot be mounted.
+ * Directories and installable files are included; other files are skipped. The
+ * caller owns the out array. Mounts/unmounts the card internally. */
+int installer_list_dir(const char *path, install_dir_entry_t *out, int max);
+
+/* Read a whole SD file relative to the mount point into PSRAM. Returns the
+ * buffer (caller heap_caps_free's) and sets *out_size, or NULL on failure
+ * (missing / empty / larger than INSTALL_MAX_FILE_BYTES / read error). Mounts
+ * and unmounts the card internally. */
+uint8_t *installer_read_file(const char *path, size_t *out_size);
 #endif
