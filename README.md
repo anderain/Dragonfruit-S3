@@ -12,6 +12,8 @@ boots Palm OS 3.x to the launcher, supports stylus, Graffiti and the silkscreen
 buttons, and adds a PaperS3 display/touch/SD backend, a host UI and an on-device
 menu for installing applications and managing databases.
 
+Get firmware: [Release](https://github.com/anderain/Dragonfruit-S3/releases) | [M5 Burner](https://burner.m5stack.com/9NEUTW)
+
 ## Usage
 
 ### What you need
